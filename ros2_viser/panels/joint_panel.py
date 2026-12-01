@@ -5,7 +5,6 @@ import math
 import time
 from typing import Optional, Dict, List, Any
 from io import StringIO
-from weakref import WeakKeyDictionary
 
 import viser
 import yourdfpy
@@ -16,60 +15,6 @@ from ..i18n import get_translator
 from ..scene_utils import safe_remove
 
 logger = logging.getLogger(__name__)
-
-# Per robot interface. The panel is rebuilt on every namespace switch, but the
-# session's ROS2RobotInterface stays alive, so the next switch reuses this.
-_WAIST_PARAM_CACHE: WeakKeyDictionary = WeakKeyDictionary()
-
-
-def remember_waist_lifting_enabled(
-    interface: Any,
-    enabled: bool,
-    node: Optional[str] = None,
-) -> None:
-    """Remember ``waist_lifting_enabled`` for later panel rebuilds on this robot."""
-    if interface is None:
-        return
-    _WAIST_PARAM_CACHE[interface] = {
-        "enabled": bool(enabled),
-        "node": node,
-    }
-
-
-def _cached_waist_lifting_enabled(interface: Any) -> Optional[Dict[str, Any]]:
-    cached = _WAIST_PARAM_CACHE.get(interface)
-    if not isinstance(cached, dict) or "enabled" not in cached:
-        return None
-    return cached
-
-
-def _workspace_namespace(interface: Any) -> str:
-    cfg = getattr(interface, "config", None)
-    if cfg is None:
-        return ""
-    raw = getattr(cfg, "namespace", None) or getattr(cfg, "topic_prefix", None) or ""
-    return str(raw).strip("/")
-
-
-def _qualify_controller_node(interface: Any, node_name: str) -> str:
-    """Return an absolute controller node name under the robot namespace.
-
-    ``body_controller`` is often a relative name (``ocs2_wbc_controller``) because
-    the interface node already lives in ``/g1d``. Parameter services need the
-    fully qualified name ``/g1d/ocs2_wbc_controller``.
-    """
-    name = (node_name or "").strip()
-    if not name:
-        return ""
-    if not name.startswith("/"):
-        name = "/" + name
-    namespace = _workspace_namespace(interface)
-    if not namespace:
-        return name
-    prefix = f"/{namespace}/"
-    if name == f"/{namespace}" or name.startswith(prefix):
-        return name
-    return f"/{namespace}{name}"
 
 
 class JointPanel:
@@ -297,6 +242,8 @@ class JointPanel:
             # But GUI operations are done outside lock to avoid blocking
             if needs_init:
                 self._initialize_joints_from_categorized(categorized_joint_state)
+            elif self._joints_initialized:
+                self._merge_new_head_body_joints(categorized_joint_state)
             
             # Get control mode status
             is_control_mode = self._is_joint_control_enabled
@@ -483,15 +430,12 @@ class JointPanel:
             
             # Only update if target positions actually changed
             current_positions = list(body_current_target)
+            if len(current_positions) != len(body_joint_names):
+                return
             if self._last_body_current_target == current_positions:
                 return
             
-            update_count = min(len(body_joint_names), len(current_positions))
-            
-            for i in range(update_count):
-                joint_name = body_joint_names[i]
-                target_value = current_positions[i]
-                
+            for joint_name, target_value in zip(body_joint_names, current_positions):
                 # Update cached joint position
                 self._joint_positions[joint_name] = target_value
                 
@@ -508,33 +452,158 @@ class JointPanel:
         except Exception as e:
             logger.error(f"Error updating body current target from interface: {e}", exc_info=True)
     
+    _ROS_TO_PANEL_CATEGORY = {
+        "head": "head",
+        "body": "body",
+        "left_arm": "left",
+        "right_arm": "right",
+        "left_gripper": "left_hand",
+        "right_gripper": "right_hand",
+        "arm": "left",
+        "gripper": "left_hand",
+    }
+
+    def _controller_backed_categories(self) -> set:
+        """Arm and hand categories that still require a live controller."""
+        if self.ros2_interface is None:
+            return set()
+        categories = set()
+        if self.ros2_interface.left_arm_handler is not None:
+            categories.add("left")
+        if self.ros2_interface.right_arm_handler is not None:
+            categories.add("right")
+        if self.ros2_interface.left_hand_joint_controller_pub is not None:
+            categories.add("left_hand")
+        if self.ros2_interface.right_hand_joint_controller_pub is not None:
+            categories.add("right_hand")
+        return categories
+
     def _get_available_categories(self) -> List[str]:
-        """Get available joint categories based on ros2_interface configuration.
-        
-        Returns list of categories that have controllers available.
+        """Categories to show in the dropdown.
+
+        Head and body follow joints already classified by the interface.
+        Arms and hands still require their controllers.
         """
         categories = []
-        
-        # Check which controllers are available
-        if self.ros2_interface.head_joint_controller_pub is not None:
-            categories.append('head')
-        
-        if self.ros2_interface.body_joint_controller_pub is not None:
-            categories.append('body')
-        
-        if self.ros2_interface.left_arm_handler is not None:
-            categories.append('left')
-        
-        if self.ros2_interface.right_arm_handler is not None:
-            categories.append('right')
-        
-        if self.ros2_interface.left_hand_joint_controller_pub is not None:
-            categories.append('left_hand')
-        
-        if self.ros2_interface.right_hand_joint_controller_pub is not None:
-            categories.append('right_hand')
-        
+        if self._category_to_joints.get("head"):
+            categories.append("head")
+        if self._category_to_joints.get("body"):
+            categories.append("body")
+        controller_categories = self._controller_backed_categories()
+        for category in ("left", "right", "left_hand", "right_hand"):
+            if category in controller_categories:
+                categories.append(category)
         return categories
+
+    def _merge_classified_joints(
+        self,
+        categorized_joint_state: Dict[str, Any],
+        *,
+        only_new_head_body: bool,
+    ) -> set:
+        """Add joints from the interface classification.
+
+        Returns the panel categories that gained at least one joint.
+        Existing joints and their slider values are left in place.
+        """
+        grown = set()
+        controller_categories = self._controller_backed_categories()
+        for ros_category, joint_data in categorized_joint_state.items():
+            if ros_category == "timestamp" or not isinstance(joint_data, dict):
+                continue
+            panel_category = self._ROS_TO_PANEL_CATEGORY.get(ros_category)
+            if panel_category is None:
+                continue
+            if only_new_head_body and panel_category not in ("head", "body"):
+                continue
+            if (
+                panel_category not in ("head", "body")
+                and panel_category not in controller_categories
+            ):
+                continue
+            names = joint_data.get("names") or []
+            positions = joint_data.get("positions") or []
+            for index, joint_name in enumerate(names):
+                if joint_name in self._joint_to_category:
+                    continue
+                self._joint_names.append(joint_name)
+                self._joint_to_category[joint_name] = panel_category
+                self._category_to_joints.setdefault(panel_category, []).append(joint_name)
+                if index < len(positions):
+                    self._joint_positions[joint_name] = positions[index]
+                else:
+                    self._joint_positions[joint_name] = 0.0
+                grown.add(panel_category)
+        return grown
+
+    def _preserve_slider_positions(self) -> None:
+        """Copy current slider values so a rebuild does not reset them."""
+        for joint_name, control in self._joint_controls.items():
+            slider = control.get("slider")
+            if slider is None:
+                continue
+            try:
+                self._joint_positions[joint_name] = slider.value
+            except Exception:
+                pass
+
+    def _ensure_category_dropdown(self) -> None:
+        """Create the category dropdown once classified joints exist."""
+        if (
+            self._folder_handle is None
+            or self._category_dropdown is not None
+            or self.server is None
+        ):
+            return
+        available = self._get_available_categories()
+        if not available:
+            return
+        if self._current_category not in available:
+            self._current_category = available[0]
+        options = [self._translated_category_label(category) for category in available]
+        with self._folder_handle:
+            self._category_dropdown = self.server.gui.add_dropdown(
+                self.translator("joint_category"),
+                options=options,
+                initial_value=self._translated_category_label(self._current_category),
+            )
+            self._category_dropdown.on_update(lambda _: self._on_category_changed())
+            if self._status_text is None:
+                self._status_text = self.server.gui.add_text(
+                    self.translator("status"),
+                    initial_value=self.translator("waiting_for_joints"),
+                    disabled=True,
+                )
+        self._rebuild_joint_controls()
+
+    def _on_classified_categories_grown(self, grown: set) -> None:
+        """Refresh the dropdown, and sliders only for the category on screen."""
+        if not grown or not self._initialized:
+            return
+        if "body" in grown and self._waist_folder is None:
+            self._create_waist_controls()
+        if self._category_dropdown is None:
+            self._ensure_category_dropdown()
+            return
+        if self._current_category in grown:
+            self._preserve_slider_positions()
+            self._rebuild_joint_controls()
+            return
+        self._update_category_options()
+
+    def _merge_new_head_body_joints(self, categorized_joint_state: Dict[str, Any]) -> None:
+        """Add head and body joints that were absent from the first snapshot."""
+        grown = self._merge_classified_joints(
+            categorized_joint_state,
+            only_new_head_body=True,
+        )
+        if not grown:
+            return
+        logger.debug(
+            "Added joints for categories: %s",
+            ", ".join(sorted(grown)),
+        )
+        self._on_classified_categories_grown(grown)
 
     _CATEGORY_I18N_KEYS = {
         "body": "category_body",
@@ -633,92 +702,40 @@ class JointPanel:
             self._joint_limits_initialized = True
     
     def _initialize_joints_from_categorized(self, categorized_joint_state: Dict[str, Any]):
-        """Initialize joint data structures from categorized joint state.
-        
-        Uses ros2_interface's built-in categorization to determine which joints
-        belong to which category (head, body, left_arm, right_arm, left_hand, right_hand).
-        Only includes joints that have corresponding controllers available.
-        
-        This method modifies shared data structures, so it should be called
-        with proper synchronization. GUI operations are done outside the lock
-        to avoid blocking.
+        """Initialize joint data from the interface classification.
+
+        Head and body come from that classification. Arms and hands still
+        require a controller. Later messages can add head and body joints
+        through ``_merge_new_head_body_joints``.
         """
-        # Double-check pattern to avoid unnecessary work
         if self._joints_initialized:
             return
-        
-        # Prepare data structures (work done inside lock for thread safety)
-        joint_names_list = []
-        category_to_joints_dict = {}
-        joint_to_category_dict = {}
-        joint_positions_dict = {}
-        
-        # Map ros2_interface categories to joint_panel categories
-        # ros2_interface uses: 'head', 'body', 'left_arm', 'right_arm', 'left_gripper', 'right_gripper', 'arm', 'gripper', 'other'
-        # joint_panel uses: 'head', 'body', 'left', 'right', 'left_hand', 'right_hand'
-        category_mapping = {
-            'head': 'head',
-            'body': 'body',
-            'left_arm': 'left',
-            'right_arm': 'right',
-            'left_gripper': 'left_hand',  # Gripper joints are treated as hand joints
-            'right_gripper': 'right_hand',
-            'arm': 'left',  # Single-arm mode
-            'gripper': 'left_hand',  # Single-arm mode gripper
-        }
-        
-        # Get available categories based on controllers
-        available_categories = set(self._get_available_categories())
-        
-        # Process categorized joints from ros2_interface
-        for ros2_category, joint_data in categorized_joint_state.items():
-            if ros2_category == 'timestamp':
-                continue
-            
-            # Map to joint_panel category
-            panel_category = category_mapping.get(ros2_category)
-            if panel_category is None:
-                continue  # Skip 'other' category
-            
-            # Only include categories that have controllers available
-            if panel_category not in available_categories:
-                continue
-            
-            joint_names = joint_data.get('names', [])
-            positions = joint_data.get('positions', [])
-            
-            # Add joints to data structures
-            for i, joint_name in enumerate(joint_names):
-                joint_names_list.append(joint_name)
-                joint_to_category_dict[joint_name] = panel_category
-                if panel_category not in category_to_joints_dict:
-                    category_to_joints_dict[panel_category] = []
-                category_to_joints_dict[panel_category].append(joint_name)
-                # Initialize position from categorized state if available
-                if i < len(positions):
-                    joint_positions_dict[joint_name] = positions[i]
-                else:
-                    joint_positions_dict[joint_name] = 0.0
-        
-        # Update shared data structures (quick operation)
-        self._joint_names = joint_names_list
-        self._category_to_joints = category_to_joints_dict
-        self._joint_to_category = joint_to_category_dict
-        self._joint_positions = joint_positions_dict
+
+        self._joint_names = []
+        self._category_to_joints = {}
+        self._joint_to_category = {}
+        self._joint_positions = {}
+        grown = self._merge_classified_joints(
+            categorized_joint_state,
+            only_new_head_body=False,
+        )
         self._joints_initialized = True
-        
-        # Log and rebuild GUI OUTSIDE lock to avoid blocking
+
         logger.debug(f"Initialized {len(self._joint_names)} joints for control")
         for cat, joints in self._category_to_joints.items():
             logger.debug(f"  {cat}: {len(joints)} joints")
-        
-        # Load joint limits from URDF (outside lock to avoid blocking)
+
         if not self._joint_limits_initialized:
             self._load_joint_limits_from_urdf()
-        
-        # Rebuild GUI after joints initialized (outside lock to avoid blocking)
-        if self._initialized:
+
+        if not self._initialized:
+            return
+        if self._category_dropdown is None:
+            self._ensure_category_dropdown()
+        else:
             self._rebuild_joint_controls()
+        if "body" in grown and self._waist_folder is None:
+            self._create_waist_controls()
     
     def _init_gui(self):
         """Initialize Joint control panel GUI elements."""
@@ -795,84 +812,8 @@ class JointPanel:
         self._waist_pose_absolute_enabled = (
             getattr(self.ros2_interface, "waist_lifting_pose_absolute_pub", None) is not None
         )
-
-        cached = _cached_waist_lifting_enabled(self.ros2_interface)
-        if cached is not None:
-            self._waist_enabled = bool(cached["enabled"])
-            logger.debug(
-                "Using cached waist_lifting_enabled=%s (node=%s)",
-                self._waist_enabled,
-                cached.get("node"),
-            )
-            return
-
-        try:
-            # Prefer discovered body controller node (split body_joint_controller or WBC).
-            # Qualify with the robot namespace: the interface stores a relative name.
-            candidate_nodes: List[str] = []
-            body_node = _qualify_controller_node(
-                self.ros2_interface,
-                getattr(self.ros2_interface, "body_controller", "") or "",
-            )
-            if body_node:
-                candidate_nodes.append(body_node)
-            for fallback in ("/body_joint_controller", "/ocs2_wbc_controller"):
-                qualified = _qualify_controller_node(self.ros2_interface, fallback)
-                if qualified and qualified not in candidate_nodes:
-                    candidate_nodes.append(qualified)
-
-            # Only call parameter services for nodes that are actually in the graph.
-            # A missing service blocks for the full wait_for_service timeout.
-            try:
-                known_nodes = {
-                    node.get("full_name")
-                    for node in self.ros2_interface.list_nodes()
-                }
-            except Exception as e:
-                logger.warning(f"Failed to list nodes for waist parameter lookup: {e}")
-                self._waist_enabled = False
-                return
-            live_nodes = [name for name in candidate_nodes if name in known_nodes]
-
-            enabled = False
-            queried_node = None
-            saw_params = False
-            for node_name in live_nodes:
-                try:
-                    params = self.ros2_interface.list_node_parameters(node_name)
-                except Exception:
-                    continue
-                if not params:
-                    continue
-                saw_params = True
-                for param in params:
-                    if param.get("name") == "waist_lifting_enabled":
-                        enabled = bool(param.get("value"))
-                        queried_node = node_name
-                        break
-                if queried_node is not None:
-                    break
-
-            self._waist_enabled = enabled
-            # Cache a real answer only. An empty service response is a timeout,
-            # and retrying that on the next switch is cheaper than sticking a false.
-            if queried_node is not None or saw_params:
-                remember_waist_lifting_enabled(
-                    self.ros2_interface, enabled, queried_node
-                )
-            logger.info(
-                "Waist control enabled=%s (node=%s), lift command=%s, turn command=%s, "
-                "pose relative=%s, pose absolute=%s",
-                self._waist_enabled,
-                queried_node,
-                self._waist_command_enabled,
-                self._waist_turning_command_enabled,
-                self._waist_pose_relative_enabled,
-                self._waist_pose_absolute_enabled,
-            )
-        except Exception as e:
-            logger.warning(f"Failed to query waist_lifting_enabled: {e}")
-            self._waist_enabled = False
+        enabled = self.ros2_interface.get_waist_lifting_enabled()
+        self._waist_enabled = bool(enabled)
 
     def _create_waist_controls(self):
         """Create waist control UI (step distance + hold velocity)."""
@@ -1105,9 +1046,6 @@ class JointPanel:
             # Create joint sliders (for all categories including left/right in MOVEJ mode)
             for joint_name in joints_to_show:
                 self._create_joint_control(joint_name)
-
-        if self._current_category == "body" and self._body_link3_pose_html is None:
-            self._create_body_link3_pose_display()
 
         # Create send button at the bottom (after all controls)
         if self._folder_handle is not None:
@@ -1427,20 +1365,11 @@ class JointPanel:
                     logger.info("Published right arm end-effector target (OCS2 mode, no frame_id available)")
             return
         
-        # Handle joint position control for other categories
-        joint_names = list(self._category_to_joints.get(self._current_category, []))  # Copy
-        
-        if not joint_names:
+        # Handle joint position control for other categories.
+        # Category lists keep the controller joints order from the categorized state.
+        positions = self._category_command_positions(self._current_category)
+        if not positions:
             return
-        
-        # Collect positions from sliders
-        positions = []
-        for joint_name in joint_names:
-            if joint_name in self._joint_controls:
-                slider = self._joint_controls[joint_name]['slider']
-                positions.append(slider.value)
-            else:
-                positions.append(self._joint_positions.get(joint_name, 0.0))
         
         # Publish based on category
         if self._current_category == "head":
@@ -1468,6 +1397,16 @@ class JointPanel:
         
         if self._current_category not in ["left", "right"]:
             logger.info(f"Published {len(positions)} joint positions for category: {self._current_category}")
+
+    def _category_command_positions(self, category: str) -> List[float]:
+        joint_names = self._category_to_joints.get(category, [])
+        positions = []
+        for joint_name in joint_names:
+            if joint_name in self._joint_controls:
+                positions.append(self._joint_controls[joint_name]['slider'].value)
+            else:
+                positions.append(self._joint_positions.get(joint_name, 0.0))
+        return positions
     
     def _on_waist_action_group_click(self, event: viser.GuiEvent):
         """Handle waist button group clicks (step distance commands)."""
@@ -1726,7 +1665,8 @@ class JointPanel:
             return
 
         visible = (
-            self._current_category == "body"
+            self._waist_enabled
+            and self._current_category == "body"
             and self._is_joint_control_enabled
             and self._joints_initialized
         )
@@ -1769,10 +1709,9 @@ class JointPanel:
             # Update FSM state from interface (non-blocking, called from main loop)
             fsm_state_changed = self._update_fsm_state_from_interface()
             
-            # Update joint state from interface when FSM state changes OR when joints are not initialized
-            # This ensures joints are initialized even if FSM state doesn't change
-            if fsm_state_changed or not self._joints_initialized:
-                self._update_joint_state_from_interface()
+            # Keep reading categorized joint state so head and body joints that
+            # arrive after the first snapshot can join the dropdown.
+            self._update_joint_state_from_interface()
 
             # Left/right arm controls depend on the FSM mode:
             # OCS2 shows end-effector pose controls, MOVEJ shows joint sliders.
