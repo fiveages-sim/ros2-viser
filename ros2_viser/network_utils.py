@@ -5,7 +5,6 @@ import socket
 import struct
 import fcntl
 import logging
-import qrcode
 from typing import Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -111,18 +110,17 @@ def get_local_ip() -> Tuple[str, Optional[str], bool]:
 def get_viser_server_port(server, default_port: int = 8080) -> int:
     """
     从 viser 服务器对象获取实际监听的端口号
-    
+
+    ``ViserServer()`` binds its websocket synchronously, so the port is
+    available as soon as the constructor returns; no sleep is needed here.
+
     Args:
         server: viser.ViserServer 实例
         default_port: 如果无法获取端口时的默认端口
-        
+
     Returns:
         服务器端口号
     """
-    import time
-    # 等待服务器完全启动
-    time.sleep(0.5)
-    
     # 从 _websock_server._port 获取端口
     try:
         if hasattr(server, '_websock_server'):
@@ -172,6 +170,8 @@ def display_server_qrcode(server_url: str) -> None:
     """
 
     try:
+        import qrcode
+
         # 生成二维码
         qr = qrcode.QRCode(
             version=1,

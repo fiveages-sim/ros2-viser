@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import os
 import threading
 import time
 import warnings
@@ -15,10 +16,11 @@ import yourdfpy
 from viser.extras import ViserUrdf
 
 from ros2_robot_interface import ROS2RobotInterface, ROS2RobotInterfaceConfig
-from ros2_robot_interface.utils.discovery import discover_robot_description_topics
+from ros2_robot_interface.utils.discovery import GraphSnapshot, discover_robot_description_topics
 from ros2_robot_interface.utils.rclpy_context import shutdown_rclpy_if_owned
 from ros2_robot_interface.utils.topic_namespace import topic_prefix_from_robot_description
 from .config import ROS2ViserConfig
+from .hud import SessionHud
 from .scene_utils import safe_remove
 from .end_effector_marker import EndEffectorMarkerManager
 from .i18n import get_translator, set_global_language
@@ -40,6 +42,61 @@ _PREFERRED_VIZ_FRAMES = ("world", "map", "odom", "base_footprint", "base_link")
 # worker never started or died): the update loop then clears it so panels and
 # stale-robot cleanup resume.
 _SWITCH_STUCK_AFTER_S = 60.0
+_ROOT_ROBOT_DESCRIPTION = "/robot_description"
+_WBC_MODE_TOPIC = "/ocs2_wbc_controller/target_joint_position"
+
+
+def graph_mode_signature(
+    topics: Optional[list[str]],
+    topic_prefix: str = "",
+    *,
+    allow_global_fallback: bool = False,
+) -> tuple[bool, bool, bool]:
+    """(is_wbc, has_body_joint_topic, has_head_joint_topic) from graph topic names.
+
+    Accepts both the robot-scoped names (``/{prefix}/ocs2_wbc_controller/...``)
+    and the global fallback used by single-robot deployments.
+    """
+    available = set(topics or [])
+    prefix = (topic_prefix or "").rstrip("/")
+
+    def present(name: str) -> bool:
+        scoped = f"{prefix}{name}" if prefix else name
+        if scoped in available:
+            return True
+        return bool(allow_global_fallback and name in available)
+
+    is_wbc = present(_WBC_MODE_TOPIC)
+    return (
+        is_wbc,
+        is_wbc and present(_WBC_MODE_TOPIC + "/body"),
+        is_wbc and present(_WBC_MODE_TOPIC + "/head"),
+    )
+
+
+def pick_auto_load_topic(
+    topics: Optional[list[str]],
+    *,
+    prefer_namespaced_robots: bool = True,
+) -> Optional[str]:
+    """Choose which discovered robot to auto-load while none is loaded.
+
+    Priority: the default (root) workspace when it is the only candidate group;
+    a single namespaced robot; otherwise wait for the user (multiple choices).
+    Returns None when no unambiguous candidate exists.
+    """
+    topics = [topic for topic in (topics or []) if topic]
+    if not topics:
+        return None
+    namespaced = [topic for topic in topics if topic != _ROOT_ROBOT_DESCRIPTION]
+    root_present = _ROOT_ROBOT_DESCRIPTION in topics
+    if namespaced:
+        if root_present and not prefer_namespaced_robots:
+            return _ROOT_ROBOT_DESCRIPTION
+        if len(namespaced) == 1:
+            return namespaced[0]
+        return None
+    return _ROOT_ROBOT_DESCRIPTION if root_present else None
 
 
 @dataclass
@@ -55,6 +112,7 @@ class RobotSession:
     robot_base_frame: viser.FrameHandle
     urdf_root_link: Optional[str]
     urdf_hash: str
+    urdf_string: str = ""
     urdf_all_joint_names: list[str] = field(default_factory=list)
     urdf_actuated_joint_names: list[str] = field(default_factory=list)
     mimic_joint_info: dict = field(default_factory=dict)
@@ -69,6 +127,16 @@ class RobotSession:
     # Wall-clock time, matching ``interface.tf_last_msg_time`` /
     # ``get_last_joint_state_time()``.
     created_ts: float = field(default_factory=time.time)
+    # Last time a browser activated this session: a freshly (re)activated robot
+    # is not hidden by the stale prune before its replacement data arrives.
+    last_activation_ts: float = 0.0
+    # WBC mode detected when this session was created; a late WBC upgrade
+    # triggers one session reload (mode watch).
+    is_wbc: bool = False
+    wbc_body_topic: bool = False
+    wbc_head_topic: bool = False
+    mode_reload_scheduled: bool = False
+    hud: Optional[SessionHud] = None
     last_data_ts: float = 0.0
     # Hidden because it stopped publishing data (publisher may still exist).
     stale_hidden: bool = False
@@ -96,6 +164,13 @@ class ClientView:
     hardware_panel: Optional[HardwarePanel] = None
     controller_panel: Optional[ControllerPanel] = None
     marker_manager: Optional[EndEffectorMarkerManager] = None
+    # RViz-parity HUD cards (tracking error / MPC + teleop); one markdown block
+    # per browser, refreshed from the session's shared telemetry.
+    hud_handle: Optional[object] = None
+    hud_panel: Optional[object] = None
+    hud_last_update: float = 0.0
+    hud_last_markdown: str = ""
+    hud_last_visible: bool = False
     switching: bool = False
     controls_bound: bool = False
     # Ignore a browser echo of the picker's first entry until this monotonic time.
@@ -103,6 +178,10 @@ class ClientView:
     snap_guard_until: float = 0.0
     # When the picker was last written programmatically (for diagnostics).
     last_dropdown_write_ts: float = 0.0
+    # Programmatic reset to the empty entry: ignore the browser echo for a short
+    # time so clearing a destroyed session does not count as a user "unload"
+    # (which would suppress auto-discovery).
+    empty_echo_guard_until: float = 0.0
     restoring_dropdown: bool = False
     queued_robot_topic: Optional[str] = None
     has_queued_robot: bool = False
@@ -135,13 +214,18 @@ class ROS2ViserVisualizer:
         ```
     """
     
-    def __init__(self, config: ROS2ViserConfig):
+    def __init__(self, config: ROS2ViserConfig, *, server: Optional[viser.ViserServer] = None):
         """Initialize the ROS2 Viser visualizer.
-        
+
         Args:
             config: Configuration for the visualizer.
+            server: Optional already-created Viser server. When given (the
+                launch entry creates it before importing the heavy
+                dependencies), ``start()`` reuses it so the browser page can
+                open earlier; the visualizer registers its hooks on it.
         """
         self.config = config
+        self._preset_server = server
         
         # Initialize translator with config language
         set_global_language(config.language)
@@ -202,11 +286,28 @@ class ROS2ViserVisualizer:
 
         # Robot namespace picker
         self._discovered_robot_topics: list[str] = []
+        # Full graph snapshot from the latest scan. Passed to interface.connect()
+        # so each interface does not repeat the graph settle (P1).
+        self._last_graph_topics: Optional[list[str]] = None
+        self._last_graph_actions: Optional[list[str]] = None
+        self._last_graph_scan_ts: float = 0.0
+        # Periodic "nothing is loaded yet → look for a robot" watcher.
+        self._auto_discover_thread: Optional[threading.Thread] = None
+        self._auto_discover_stop = threading.Event()
+        self._auto_discover_snapshot: Optional[GraphSnapshot] = None
+        self._auto_load_suppressed: bool = False
+        self._pending_mode_reloads: set[str] = set()
+        self._last_auto_discover_topics: frozenset[str] = frozenset()
         self._selected_robot_topic: Optional[str] = None
         self._robot_dropdown: Optional[viser.GuiDropdownHandle] = None
         self._refresh_robots_button: Optional[viser.GuiButtonHandle] = None
         self._switching_robot = False
         self._robot_switch_lock = threading.Lock()
+        # Serializes browser view add/remove with the update loop and switches.
+        self._client_views_lock = threading.RLock()
+        # Serializes session creation/activation/destruction with stale-prune so
+        # a switch never activates a session a concurrent prune just destroyed.
+        self._session_lock = threading.RLock()
         # Serialize scene graph mutations (switch thread vs update loop).
         self._scene_lock = threading.Lock()
         # After an intentional connect/switch, skip the update-loop "reconnected" path once.
@@ -338,10 +439,44 @@ class ROS2ViserVisualizer:
             logger.debug(f"Failed to restore scene environment: {e}")
 
     def _destroy_session(self, topic: str) -> None:
-        """Fully remove one cached session (scene + disconnect)."""
-        session = self._robot_sessions.pop(topic, None)
+        """Fully remove one cached session (scene + disconnect).
+
+        Every browser panel bound to this robot is detached first; otherwise a
+        later panel update would call into a destroyed interface (rclpy reports
+        an invalid context) or show a stale robot.
+        """
+        with self._require_session_lock():
+            session = self._robot_sessions.pop(topic, None)
         if session is None:
             return
+        if getattr(session, "hud", None) is not None:
+            try:
+                session.hud.close()
+            except Exception as e:
+                logger.debug(f"HUD telemetry close failed: {e}")
+            session.hud = None
+        for view in list(self._client_views.values()):
+            if view.selected_robot_topic != topic:
+                continue
+            # Arm before touching the GUI: viser dispatches browser picker
+            # updates on a worker thread, so the echo can race the options/value
+            # write and arrive before the guard set at the end of the setter.
+            now = time.monotonic()
+            view.empty_echo_guard_until = max(
+                getattr(view, "empty_echo_guard_until", 0.0),
+                now + _ROBOT_DROPDOWN_SNAP_GUARD_S,
+            )
+            self._cleanup_client_control_ui(view)
+            view.selected_robot_topic = None
+            view.controls_bound = False
+            view.has_queued_robot = False
+            view.queued_robot_topic = None
+            try:
+                self._set_client_robot_dropdown(view, None)
+            except Exception as e:
+                logger.debug(f"Client {view.client_id} picker reset failed: {e}")
+        if self._selected_robot_topic == topic:
+            self._selected_robot_topic = None
         if self._active_session_key == topic:
             self._cleanup_control_ui()
             self._bind_session(None)
@@ -382,12 +517,13 @@ class ROS2ViserVisualizer:
                 urdf_actuated_joint_names,
                 mimic_joint_info,
                 joint_name_to_urdf_index,
-            ) = self._load_urdf_model(urdf_string)
+            ) = self._load_urdf_model(urdf_string, load_collision_meshes=True)
             robot_base_frame, urdf_vis, urdf_root_link = self._create_urdf_scene(
                 urdf, session.root_node_name
             )
 
             session.urdf = urdf
+            session.urdf_string = urdf_string
             session.urdf_vis = urdf_vis
             session.robot_base_frame = robot_base_frame
             session.urdf_root_link = urdf_root_link
@@ -405,7 +541,6 @@ class ROS2ViserVisualizer:
             for view in self._client_views.values():
                 if view.selected_robot_topic == session.robot_description_topic:
                     self._reinitialize_client_panels(view)
-            time.sleep(0.2)
         except Exception as e:
             logger.error(f"Failed to parse URDF: {e}", exc_info=True)
             logger.error(f"URDF data length: {len(urdf_string) if urdf_string else 0}")
@@ -429,11 +564,19 @@ class ROS2ViserVisualizer:
             node_name=self._session_ros_node_name(topic_prefix),
             namespace=node_namespace,
             gripper_enabled=self.config.enable_gripper_panel,
-            # Visualization tolerates brief gaps better than control clients.
-            joint_state_timeout=3.0,
+            # Keep `is_connected` about the ROS connection, not about a brief
+            # joint-state gap: stale data is tracked separately via message
+            # timestamps (session pruning), and a transient timeout must not
+            # make panels believe the interface is dead.
+            joint_state_timeout=0.0,
             topic_prefix=topic_prefix,
             robot_description_topic=robot_description_topic,
             nav_enabled=False,
+            # Reuse the startup/refresh graph snapshot instead of re-settling.
+            prefetched_topics=self._last_graph_topics,
+            prefetched_actions=self._last_graph_actions,
+            # Visualization never needs controller joint order to block connect.
+            sync_controller_params=False,
         )
         interface = ROS2RobotInterface(interface_config)
         if self.config.auto_connect:
@@ -575,13 +718,27 @@ class ROS2ViserVisualizer:
         return f"{ns}/robot_description"
 
     def _scan_robot_description_topics(self) -> list[str]:
-        """Scan the ROS graph for ``*/robot_description`` String topics."""
+        """Scan the ROS graph once and keep the snapshot for interface connects."""
         try:
-            topics = discover_robot_description_topics()
-            logger.info(f"Discovered {len(topics)} robot_description topic(s): {topics}")
+            with GraphSnapshot("ros2_vis_graph_scan") as snapshot:
+                graph_topics = snapshot.topic_names(
+                    settle_s=0.05, deadline_s=0.3
+                )
+                graph_actions = snapshot.actions()
+                topics = snapshot.robot_description_topics()
+            self._last_graph_topics = graph_topics
+            self._last_graph_actions = graph_actions
+            self._last_graph_scan_ts = time.monotonic()
+            logger.info(
+                "Discovered %d robot_description topic(s): %s "
+                "(graph snapshot: %d topics, %d actions)",
+                len(topics), topics, len(graph_topics), len(graph_actions),
+            )
             return topics
         except Exception as e:
             logger.warning(f"Failed to discover robot_description topics: {e}")
+            self._last_graph_topics = None
+            self._last_graph_actions = None
             return []
 
     def _set_robot_picker_enabled(self, enabled: bool) -> None:
@@ -910,6 +1067,7 @@ class ROS2ViserVisualizer:
     def _on_refresh_robots_clicked(self) -> None:
         if self._switching_robot:
             return
+        self._auto_load_suppressed = False
         previous = self._selected_robot_topic
         self._refresh_robot_dropdown(select_topic=previous)
         self._next_stale_check = 0.0
@@ -923,6 +1081,9 @@ class ROS2ViserVisualizer:
         topic = self._topic_from_dropdown_value(value)
         if topic == self._selected_robot_topic:
             return
+        # Explicit user action: picking a robot enables auto-discovery again;
+        # explicitly selecting the empty workspace suppresses it.
+        self._auto_load_suppressed = topic is None
         self._request_robot_switch(topic)
 
     def _on_client_robot_dropdown_changed(self, view: ClientView, value: str) -> None:
@@ -935,6 +1096,15 @@ class ROS2ViserVisualizer:
             if topic is not None:
                 view.queued_robot_topic = topic
                 view.has_queued_robot = True
+            return
+        if topic is None and time.monotonic() < getattr(view, "empty_echo_guard_until", 0.0):
+            # Echo of a programmatic reset after a session was destroyed. This is
+            # not the user choosing the empty workspace, so it must not suppress
+            # auto-discovery or request an extra empty-workspace switch.
+            logger.info(
+                "Ignoring programmatic empty-workspace echo for client %s",
+                view.client_id,
+            )
             return
         if topic is None and view.controls_bound:
             # The empty entry is not offered while a robot is bound, so this is a
@@ -967,6 +1137,9 @@ class ROS2ViserVisualizer:
                 "Client %s requested empty workspace (nothing bound before)",
                 view.client_id,
             )
+            self._auto_load_suppressed = True
+        else:
+            self._auto_load_suppressed = False
         self._request_robot_switch(topic, client_view=view)
 
     def _restore_client_robot_dropdown(self, view: ClientView) -> None:
@@ -984,6 +1157,13 @@ class ROS2ViserVisualizer:
         dropdown = view.robot_dropdown
         if dropdown is None:
             return
+        if topic is None:
+            # A reset to the empty entry is programmatic; arm the echo guard
+            # before mutating options/value (the browser can echo mid-write).
+            view.empty_echo_guard_until = max(
+                getattr(view, "empty_echo_guard_until", 0.0),
+                time.monotonic() + _ROBOT_DROPDOWN_SNAP_GUARD_S,
+            )
         label = self._dropdown_value_for_topic(topic)
         options = self._client_robot_dropdown_options(view)
         if label not in options:
@@ -1002,11 +1182,16 @@ class ROS2ViserVisualizer:
                 wrote = True
         except Exception as e:
             logger.warning(f"Failed to set client robot dropdown: {e}")
-        if wrote and topic:
-            now = time.monotonic()
+        now = time.monotonic()
+        if wrote:
             view.last_dropdown_write_ts = now
+        if wrote and topic:
             view.snap_guard_label = options[0] if options else None
             view.snap_guard_until = now + _ROBOT_DROPDOWN_SNAP_GUARD_S
+        if topic is None:
+            # Reset after a destroyed/stale session: the browser will echo the
+            # empty value; that must not look like a deliberate unload.
+            view.empty_echo_guard_until = now + _ROBOT_DROPDOWN_SNAP_GUARD_S
 
     def _request_robot_switch(
         self,
@@ -1082,7 +1267,12 @@ class ROS2ViserVisualizer:
             time.sleep(0.1)
         return None
 
-    def _load_urdf_model(self, urdf_string: str) -> tuple[
+    def _load_urdf_model(
+        self,
+        urdf_string: str,
+        *,
+        load_collision_meshes: Optional[bool] = None,
+    ) -> tuple[
         yourdfpy.URDF,
         list[str],
         list[str],
@@ -1091,18 +1281,27 @@ class ROS2ViserVisualizer:
     ]:
         """Parse a URDF string into a model and joint metadata (no scene side effects)."""
         urdf_io = StringIO(urdf_string)
+        if load_collision_meshes is None:
+            load_collision_meshes = bool(
+                getattr(self.config, "load_collision_meshes", False)
+            )
         try:
             urdf = yourdfpy.URDF.load(
                 urdf_io,
                 build_scene_graph=True,
-                load_collision_meshes=True,
-                build_collision_scene_graph=True,
+                load_collision_meshes=load_collision_meshes,
+                build_collision_scene_graph=load_collision_meshes,
             )
         except (AttributeError, TypeError) as e:
             if "build_scene_graph" in str(e) or "unexpected keyword" in str(e) or "load_collision_meshes" in str(e):
                 urdf_io.seek(0)
                 try:
-                    urdf = yourdfpy.URDF.load(urdf_io, build_scene_graph=True)
+                    urdf = yourdfpy.URDF.load(
+                        urdf_io,
+                        build_scene_graph=True,
+                        load_collision_meshes=load_collision_meshes,
+                        build_collision_scene_graph=load_collision_meshes,
+                    )
                 except (AttributeError, TypeError):
                     urdf_io.seek(0)
                     urdf = yourdfpy.URDF.load(urdf_io)
@@ -1140,6 +1339,17 @@ class ROS2ViserVisualizer:
             joint_name_to_urdf_index,
         )
 
+    @staticmethod
+    def _urdf_has_collision_geometry(urdf: yourdfpy.URDF) -> bool:
+        """True when the URDF declares collision geometry (meshes may be unloaded)."""
+        try:
+            return any(
+                bool(getattr(link, "collisions", None))
+                for link in urdf.robot.links
+            )
+        except Exception:
+            return False
+
     def _create_urdf_scene(
         self,
         urdf: yourdfpy.URDF,
@@ -1152,6 +1362,7 @@ class ROS2ViserVisualizer:
         has_collision_scene = (
             hasattr(urdf, "collision_scene") and urdf.collision_scene is not None
         )
+        has_collision_geometry = has_collision_scene or self._urdf_has_collision_geometry(urdf)
         # Resolve root link from a temporary bind of urdf for helper reuse.
         previous_urdf = self.urdf
         self.urdf = urdf
@@ -1199,7 +1410,8 @@ class ROS2ViserVisualizer:
             self._ensure_scene_environment()
 
         if self._show_collision_checkbox is not None:
-            self._show_collision_checkbox.visible = has_collision_scene
+            # The toggle stays available even when meshes are loaded lazily.
+            self._show_collision_checkbox.visible = has_collision_geometry
         return robot_base_frame, urdf_vis, urdf_root_link
 
     def _activate_session(
@@ -1212,8 +1424,15 @@ class ROS2ViserVisualizer:
         session = self._robot_sessions.get(robot_description_topic)
         if session is None:
             raise KeyError(f"No cached session for {robot_description_topic}")
+        if not self._ensure_session_connected(
+            session, reason="activating session"
+        ):
+            raise RuntimeError(
+                f"ROS interface for {robot_description_topic} is not connected"
+            )
 
         self._set_session_scene_visible(session, True)
+        session.last_activation_ts = time.time()
         self._bind_session(session)
         self._selected_robot_topic = robot_description_topic
         self._update_urdf_display()
@@ -1222,13 +1441,31 @@ class ROS2ViserVisualizer:
 
         if client_view is not None:
             client_view.selected_robot_topic = robot_description_topic
-            self._reinitialize_client_panels(client_view)
-            client_view.controls_bound = True
+            client_view.controls_bound = self._reinitialize_client_panels(client_view)
         # No shared server.gui panels in multi-client mode (option B).
         logger.info("Activated robot session: %s", robot_description_topic)
 
     def _create_session(self, robot_description_topic: str) -> RobotSession:
         """Connect, parse URDF, build scene, and cache a new robot session."""
+        session_t0 = time.perf_counter()
+        # Take a fresh graph snapshot before connecting when the cached one is
+        # old or does not know this robot. The startup/refresh snapshot may
+        # predate a simulation restart (topics/controllers can change); using a
+        # stale snapshot made new sessions subscribe to a stale graph and appear
+        # "connected but silent". A snapshot taken moments ago (startup/manual
+        # refresh) is reused instead of paying for a second scan.
+        stale_scan = (
+            time.monotonic() - getattr(self, "_last_graph_scan_ts", 0.0) > 2.0
+        )
+        if (
+            stale_scan
+            or robot_description_topic not in self._discovered_robot_topics
+            or self._last_graph_topics is None
+        ):
+            try:
+                self._discovered_robot_topics = self._scan_robot_description_topics()
+            except Exception as e:
+                logger.warning(f"Graph rescan before session creation failed: {e}")
         topic_prefix = topic_prefix_from_robot_description(robot_description_topic)
         root_node_name = self._session_root_node_name(robot_description_topic)
         # joint_states resolved in connect(): prefer /{prefix}/joint_states;
@@ -1240,8 +1477,10 @@ class ROS2ViserVisualizer:
         )
         robot_base_frame = None
         urdf_vis = None
+        t_connect = time.perf_counter()
         try:
             description = self._wait_for_robot_description(interface=interface)
+            t_wait = time.perf_counter()
             if not description:
                 raise TimeoutError(
                     f"Failed to receive robot description from {robot_description_topic}"
@@ -1258,11 +1497,13 @@ class ROS2ViserVisualizer:
                 mimic_joint_info,
                 joint_name_to_urdf_index,
             ) = self._load_urdf_model(description)
+            t_parse = time.perf_counter()
             logger.info("✅ URDF parsed successfully")
 
             robot_base_frame, urdf_vis, urdf_root_link = self._create_urdf_scene(
                 urdf, root_node_name
             )
+            t_scene = time.perf_counter()
             session = RobotSession(
                 robot_description_topic=robot_description_topic,
                 topic_prefix=topic_prefix,
@@ -1273,14 +1514,43 @@ class ROS2ViserVisualizer:
                 robot_base_frame=robot_base_frame,
                 urdf_root_link=urdf_root_link,
                 urdf_hash=urdf_hash,
+                urdf_string=description,
                 urdf_all_joint_names=urdf_all_joint_names,
                 urdf_actuated_joint_names=urdf_actuated_joint_names,
                 mimic_joint_info=mimic_joint_info,
                 joint_name_to_urdf_index=joint_name_to_urdf_index,
                 visible=True,
             )
+            session.is_wbc = bool(getattr(interface, "is_wbc", False))
+            session.wbc_body_topic = bool(
+                getattr(interface, "_wbc_has_body_joint_topic", False)
+            )
+            session.wbc_head_topic = bool(
+                getattr(interface, "_wbc_has_head_joint_topic", False)
+            )
+            try:
+                session.hud = SessionHud(
+                    interface,
+                    enable_error=bool(getattr(self.config, "enable_error_hud", True)),
+                    enable_teleop=bool(getattr(self.config, "enable_teleop_hud", True)),
+                    transparent=bool(getattr(self.config, "hud_transparent", True)),
+                )
+                session.hud.start()
+            except Exception as e:
+                logger.warning(f"HUD telemetry unavailable for {robot_description_topic}: {e}")
+                session.hud = None
             self._robot_sessions[robot_description_topic] = session
-            time.sleep(0.2)
+            if os.environ.get("ROS2_VISER_STARTUP_LOG"):
+                logger.info(
+                    "[startup] session %s: connect=%.3fs wait_description=%.3fs "
+                    "urdf_parse=%.3fs scene_build=%.3fs total=%.3fs",
+                    robot_description_topic,
+                    t_connect - session_t0,
+                    t_wait - t_connect,
+                    t_parse - t_wait,
+                    t_scene - t_parse,
+                    time.perf_counter() - session_t0,
+                )
             return session
         except Exception:
             safe_remove(urdf_vis, label="partial URDF visualization")
@@ -1293,7 +1563,25 @@ class ROS2ViserVisualizer:
             raise
 
     def _cleanup_client_control_ui(self, view: ClientView) -> None:
-        """Tear down one browser's panels/markers."""
+        """Tear down one browser's panels/markers/HUD."""
+        hud_panel = getattr(view, "hud_panel", None)
+        if hud_panel is not None:
+            try:
+                hud_panel.remove()
+            except Exception as e:
+                logger.debug(f"Error removing client HUD panel: {e}")
+            view.hud_panel = None
+            view.hud_handle = None
+        else:
+            hud_handle = getattr(view, "hud_handle", None)
+            if hud_handle is not None:
+                try:
+                    hud_handle.remove()
+                except Exception as e:
+                    logger.debug(f"Error removing client HUD: {e}")
+                view.hud_handle = None
+        view.hud_last_markdown = ""
+        view.hud_last_visible = False
         if view.marker_manager is not None:
             try:
                 view.marker_manager.cleanup()
@@ -1316,13 +1604,23 @@ class ROS2ViserVisualizer:
                 setattr(view, attr, None)
         view.controls_bound = False
 
-    def _reinitialize_client_panels(self, view: ClientView) -> None:
-        """Bind control panels on this client to its selected robot session."""
+    def _reinitialize_client_panels(self, view: ClientView) -> bool:
+        """Bind control panels on this client to its selected robot session.
+
+        Returns True when panels were bound; False when the session is gone or
+        its interface is unusable (caller must not mark the view as bound).
+        """
         self._cleanup_client_control_ui(view)
         topic = view.selected_robot_topic
         if not topic or topic not in self._robot_sessions:
-            return
+            return False
         session = self._robot_sessions[topic]
+        if not self._ensure_session_connected(session, reason="panel bind"):
+            logger.warning(
+                "Skipping panel bind for %s: ROS interface is not connected",
+                topic,
+            )
+            return False
         client = view.client
         # Temporarily expose session via convenience attrs for helpers that read self.*
         self._bind_session(session)
@@ -1397,6 +1695,99 @@ class ROS2ViserVisualizer:
                 view.hardware_panel.initialize()
         except Exception as e:
             logger.debug(f"Client hardware panel skipped: {e}")
+
+        self._init_client_hud(view, session)
+        return True
+
+    def _init_client_hud(self, view: ClientView, session: RobotSession) -> None:
+        """Create this browser's HUD.
+
+        viser >= 1.1 exposes standalone panels (dockable / floating windows), so
+        the HUD lives in its own window instead of sharing the control panel.
+        Older viser versions fall back to an inline markdown block.
+        """
+        if getattr(session, "hud", None) is None:
+            return
+        if not (
+            getattr(self.config, "enable_error_hud", True)
+            or getattr(self.config, "enable_teleop_hud", True)
+        ):
+            return
+        gui = view.client.gui
+        try:
+            if hasattr(gui, "add_panel"):
+                panel = gui.add_panel(order=-100)
+                tab = panel.add_tab("HUD")
+                with tab:
+                    view.hud_handle = gui.add_markdown("")
+                dock = str(getattr(self.config, "hud_panel_dock", "float") or "").lower()
+                if dock == "left":
+                    panel.dock_left()
+                elif dock == "right":
+                    panel.dock_right()
+                elif dock == "float":
+                    panel.float(
+                        x=float(getattr(self.config, "hud_panel_float_x", 16.0) or 0.0),
+                        y=float(getattr(self.config, "hud_panel_float_y", 16.0) or 0.0),
+                    )
+                width = float(getattr(self.config, "hud_panel_width", 300.0) or 0.0)
+                if width > 0:
+                    panel.set_width(width)
+                panel.visible = False  # only shown while servo/teleop HUD is active
+                view.hud_panel = panel
+            else:
+                view.hud_handle = gui.add_markdown("", order=-100)
+            view.hud_last_update = 0.0
+            view.hud_last_markdown = ""
+            view.hud_last_visible = False
+        except Exception as e:
+            logger.warning(f"Client HUD creation failed: {e}")
+            view.hud_handle = None
+            view.hud_panel = None
+
+    def _update_client_hud(self, view: ClientView) -> None:
+        """Refresh one browser's HUD from the shared per-session telemetry."""
+        handle = getattr(view, "hud_handle", None)
+        if handle is None:
+            return
+        topic = view.selected_robot_topic
+        session = self._robot_sessions.get(topic) if topic else None
+        if session is None or getattr(session, "hud", None) is None:
+            if view.hud_last_markdown or view.hud_last_visible:
+                try:
+                    handle.content = ""
+                    if getattr(view, "hud_panel", None) is not None:
+                        view.hud_panel.visible = False
+                    else:
+                        handle.visible = False
+                except Exception:
+                    pass
+                view.hud_last_markdown = ""
+                view.hud_last_visible = False
+            return
+        rate = max(1.0, float(getattr(self.config, "hud_rate", 10.0) or 10.0))
+        now = time.monotonic()
+        if now - view.hud_last_update < 1.0 / rate:
+            return
+        view.hud_last_update = now
+        try:
+            markdown, visible = session.hud.render()
+        except Exception as e:
+            logger.debug(f"HUD render failed for {topic}: {e}")
+            return
+        try:
+            if markdown != view.hud_last_markdown:
+                handle.content = markdown
+                view.hud_last_markdown = markdown
+            if visible != view.hud_last_visible:
+                panel = getattr(view, "hud_panel", None)
+                if panel is not None:
+                    panel.visible = visible
+                else:
+                    handle.visible = visible
+                view.hud_last_visible = visible
+        except Exception as e:
+            logger.debug(f"HUD update failed: {e}")
 
     def _set_client_picker_enabled(self, view: ClientView, enabled: bool) -> None:
         for handle in (view.robot_dropdown, view.refresh_robots_button):
@@ -1473,17 +1864,33 @@ class ROS2ViserVisualizer:
                 bound_topic = robot_description_topic
                 return
 
-            if robot_description_topic not in self._robot_sessions:
-                self._create_session(robot_description_topic)
-                # A root-workspace robot loaded earlier (simulator default) must
-                # not linger next to the namespaced robot we just added.
-                self._prune_root_robot_sessions()
-                # New robot appears for every browser; refresh their pickers.
-                for other in self._client_views.values():
-                    if other is not client_view:
-                        self._refresh_client_robot_dropdown(other)
+            # Serialize session resolution with _destroy_session (stale prune /
+            # root-prune run on other threads). Without this, a prune could
+            # destroy the session between the lookup and the activation, leaving
+            # panels bound to a freed rcl node ("context is invalid").
+            with self._require_session_lock():
+                if robot_description_topic in self._robot_sessions:
+                    session = self._robot_sessions[robot_description_topic]
+                    if not self._ensure_session_connected(
+                        session, reason="before robot switch"
+                    ):
+                        logger.warning(
+                            "Dropping unusable session for %s and reloading it",
+                            robot_description_topic,
+                        )
+                        self._destroy_session(robot_description_topic)
 
-            self._activate_session(robot_description_topic, client_view=client_view)
+                if robot_description_topic not in self._robot_sessions:
+                    self._create_session(robot_description_topic)
+                    # A root-workspace robot loaded earlier (simulator default) must
+                    # not linger next to the namespaced robot we just added.
+                    self._prune_root_robot_sessions()
+                    # New robot appears for every browser; refresh their pickers.
+                    for other in self._client_views.values():
+                        if other is not client_view:
+                            self._refresh_client_robot_dropdown(other)
+
+                self._activate_session(robot_description_topic, client_view=client_view)
             # Namespace switch rebuilds meshes off the GUI thread; re-assert lights.
             self._ensure_scene_environment()
             bound_topic = robot_description_topic
@@ -1558,6 +1965,62 @@ class ROS2ViserVisualizer:
                 # A browser may have connected while this load was still running; it
                 # would otherwise stay panel-less until the page was refreshed.
                 self._bind_waiting_clients(bound_topic)
+
+            pending_reloads: set[str] = set()
+            with self._robot_switch_lock:
+                if getattr(self, "_pending_mode_reloads", None):
+                    pending_reloads = set(self._pending_mode_reloads)
+                    self._pending_mode_reloads.clear()
+            if pending_reloads:
+                for topic in pending_reloads:
+                    if topic in self._robot_sessions:
+                        self._destroy_session(topic)
+                next_topic = sorted(pending_reloads)[0]
+                logger.info(
+                    "Applying queued WBC mode reload for %s", next_topic
+                )
+                self._request_robot_switch(next_topic)
+
+    def _require_session_lock(self) -> threading.RLock:
+        lock = getattr(self, "_session_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._session_lock = lock
+        return lock
+
+    def _ensure_session_connected(self, session: RobotSession, *, reason: str = "") -> bool:
+        """Return True when the session's ROS interface is usable.
+
+        If a cached session's interface was disconnected (e.g. it was torn down
+        while a robot switch was racing), try one reconnect before giving up.
+        Callers treat a False result as "session unusable" and recreate it.
+        """
+        iface = getattr(session, "interface", None)
+        if iface is None:
+            return False
+        try:
+            if iface.is_connected:
+                return True
+        except Exception:
+            return False
+        if not getattr(self.config, "auto_connect", True):
+            return False
+        logger.info(
+            "Reconnecting cached interface for %s%s",
+            session.robot_description_topic,
+            f" ({reason})" if reason else "",
+        )
+        try:
+            iface.connect()
+        except Exception as e:
+            logger.warning(
+                "Reconnect failed for %s: %s", session.robot_description_topic, e
+            )
+            return False
+        try:
+            return bool(iface.is_connected)
+        except Exception:
+            return False
 
     def _bind_client_view(
         self, view: ClientView, robot_description_topic: str
@@ -1978,8 +2441,35 @@ class ROS2ViserVisualizer:
         self._update_urdf_display()
         logger.debug(f"Show visual changed to: {value}")
     
-    def _reload_session_scene(self, session: RobotSession) -> None:
+    def _reload_session_scene(
+        self,
+        session: RobotSession,
+        *,
+        load_collision_meshes: bool = False,
+    ) -> None:
         """Rebuild one session's ViserUrdf (e.g. to load collision meshes on demand)."""
+        if load_collision_meshes and session.urdf.collision_scene is None:
+            if not session.urdf_string:
+                logger.warning("Cannot load collision meshes: URDF text not cached")
+                return
+            logger.info(
+                "Parsing collision meshes on demand for %s",
+                session.robot_description_topic,
+            )
+            (
+                urdf,
+                urdf_all_joint_names,
+                urdf_actuated_joint_names,
+                mimic_joint_info,
+                joint_name_to_urdf_index,
+            ) = self._load_urdf_model(
+                session.urdf_string, load_collision_meshes=True
+            )
+            session.urdf = urdf
+            session.urdf_all_joint_names = urdf_all_joint_names
+            session.urdf_actuated_joint_names = urdf_actuated_joint_names
+            session.mimic_joint_info = mimic_joint_info
+            session.joint_name_to_urdf_index = joint_name_to_urdf_index
         with self._scene_lock:
             safe_remove(session.urdf_vis, label="URDF before reload")
             safe_remove(session.robot_base_frame, label="base frame before reload")
@@ -2025,13 +2515,13 @@ class ROS2ViserVisualizer:
                     and session.urdf.collision_scene is not None
                 )
                 loaded = getattr(session.urdf_vis, "_collision_root_frame", None) is not None
-                if has_collision and not loaded:
+                if not loaded:
                     logger.info(
                         "Loading collision meshes on demand for %s",
                         session.robot_description_topic,
                     )
                     try:
-                        self._reload_session_scene(session)
+                        self._reload_session_scene(session, load_collision_meshes=True)
                     except Exception as e:
                         logger.warning(f"Failed to load collision meshes: {e}")
         self._update_urdf_display()
@@ -2197,14 +2687,43 @@ class ROS2ViserVisualizer:
             logger.error(f"Failed to create client GUI: {e}", exc_info=True)
             return
 
-        self._client_views[client_id] = view
+        with self._client_views_lock:
+            self._client_views[client_id] = view
         logger.info("Client %s connected (per-client robot picker ready)", client_id)
         if preload_topic:
-            # Bind panels now. selected_robot_topic stays unset until activation,
-            # so this is not treated as "already controlling".
+            # If the robot is already loaded and healthy, bind this browser
+            # directly instead of triggering another global switch (which used
+            # to re-activate the session while another thread was still
+            # finishing the auto-load).
+            session = self._robot_sessions.get(preload_topic)
+            if (
+                session is not None
+                and not getattr(self, "_switching_robot", False)
+                and self._ensure_session_connected(session, reason="client connected")
+            ):
+                try:
+                    view.selected_robot_topic = None
+                    self._bind_client_view(view, preload_topic)
+                    logger.info(
+                        "Client %s bound directly to already-loaded %s",
+                        client_id,
+                        preload_topic,
+                    )
+                    return
+                except Exception as e:
+                    logger.warning(
+                        "Direct bind for client %s failed (%s); switching instead",
+                        client_id,
+                        e,
+                    )
+                    self._cleanup_client_control_ui(view)
+                    view.selected_robot_topic = None
+            # Bind panels after the switch completes. selected_robot_topic stays
+            # unset until activation, so this is not treated as "already controlling".
             self._request_robot_switch(preload_topic, client_view=view)
 
     def _on_client_refresh_robots(self, view: ClientView) -> None:
+        self._auto_load_suppressed = False
         self._discovered_robot_topics = self._scan_robot_description_topics()
         self._prune_root_robot_sessions()
         # Explicit refresh also releases/hides robots whose publisher is gone.
@@ -2217,7 +2736,8 @@ class ROS2ViserVisualizer:
 
     def _teardown_client_view(self, client) -> None:
         client_id = int(getattr(client, "client_id", id(client)))
-        view = self._client_views.pop(client_id, None)
+        with self._client_views_lock:
+            view = self._client_views.pop(client_id, None)
         if view is None:
             return
         self._cleanup_client_control_ui(view)
@@ -2228,19 +2748,24 @@ class ROS2ViserVisualizer:
         if self.server is not None:
             return
 
+        preset_server = self._preset_server
+        self._preset_server = None
         try:
-            self.server = viser.ViserServer()
+            self.server = preset_server if preset_server is not None else viser.ViserServer()
         except Exception as e:
             logger.error(f"Failed to create Viser server: {e}", exc_info=True)
             raise
 
-        try:
-            server_port = get_viser_server_port(self.server)
-            local_ip, interface_name, is_wifi = get_local_ip()
-            server_url = f"http://{local_ip}:{server_port}"
-            display_server_info(server_url, local_ip, interface_name, is_wifi, server_port)
-        except Exception as e:
-            logger.warning(f"⚠️ 无法显示服务器信息: {e}")
+        if preset_server is None:
+            # The launch entry announces the URL itself when it creates the
+            # server early; avoid printing it twice.
+            try:
+                server_port = get_viser_server_port(self.server)
+                local_ip, interface_name, is_wifi = get_local_ip()
+                server_url = f"http://{local_ip}:{server_port}"
+                display_server_info(server_url, local_ip, interface_name, is_wifi, server_port)
+            except Exception as e:
+                logger.warning(f"⚠️ 无法显示服务器信息: {e}")
 
         logger.debug("Adding ground grid and default lighting...")
         self._ensure_scene_environment()
@@ -2262,6 +2787,18 @@ class ROS2ViserVisualizer:
             )
             self._update_thread.start()
             logger.debug("Update loop started")
+
+        # A browser can connect while the heavy imports / startup scan are still
+        # running (the server is created first by the launch entry). Bind those
+        # already-connected clients now so they don't need a page refresh.
+        try:
+            for client in list(self.server.get_clients().values()):
+                try:
+                    self._setup_client_view(client)
+                except Exception as e:
+                    logger.debug(f"Late client bind skipped for {client}: {e}")
+        except Exception as e:
+            logger.debug(f"Late client bind skipped: {e}")
 
     def _init_control_panels(self):
         """Create FSM / gripper / joint / hardware / controller panels after ROS connect."""
@@ -2507,6 +3044,7 @@ class ROS2ViserVisualizer:
                                 view.joint_panel.update()
                             if view.marker_manager is not None:
                                 view.marker_manager.update()
+                            self._update_client_hud(view)
                         except Exception as e:
                             logger.debug(
                                 f"Client {view.client_id} panel update failed: {e}"
@@ -2593,7 +3131,20 @@ class ROS2ViserVisualizer:
         except Exception as e:
             logger.debug(f"joint-state liveness query failed: {e}")
         try:
-            tf_ts = float(getattr(session.interface, "tf_last_msg_time", 0.0) or 0.0)
+            # Scope TF liveness to this robot: a shared /tf graph with other
+            # robots must not keep a stopped robot looking alive.
+            frames = set(getattr(getattr(session, "urdf", None), "link_map", {}) or {})
+            root_link = getattr(session, "urdf_root_link", None)
+            if root_link:
+                frames.add(str(root_link))
+            getter = getattr(session.interface, "get_last_tf_time", None)
+            if callable(getter):
+                tf_ts = float(getter(frames) or 0.0)
+                if tf_ts <= 0.0 and not frames:
+                    # URDF-less session: fall back to the global timestamp.
+                    tf_ts = float(getattr(session.interface, "tf_last_msg_time", 0.0) or 0.0)
+            else:
+                tf_ts = float(getattr(session.interface, "tf_last_msg_time", 0.0) or 0.0)
             latest = max(latest, tf_ts)
         except Exception as e:
             logger.debug(f"TF liveness query failed: {e}")
@@ -2602,46 +3153,77 @@ class ROS2ViserVisualizer:
     def _maybe_prune_stale_sessions(self) -> None:
         """Drop or hide robots left over from a previous simulation run.
 
-        Sessions stay cached so switching back is instant, but when a simulator
-        stops the robot would stay in the scene forever — the next run then shows
-        an extra robot. After a grace period without data:
+        Two independent timeouts keep cleanup fast without hiding a live robot:
 
-        * no publisher on the topic → the robot is gone, destroy the session;
-        * publisher still there but silent (leftover nodes) → keep the session but
-          hide the robot until data flows again.
+        * ``prune_remove_missing_after`` (default 1.5 s): the robot_description
+          publisher is gone -> release the session (a stopped simulation is
+          cleaned up within a couple of seconds);
+        * ``prune_stale_robots_after`` (default 5 s): the publisher is still alive
+          but no joint_states/TF arrive -> keep the session but hide the robot,
+          so leftover simulator nodes do not leave a frozen robot in the scene.
+
+        Checks run every ``prune_check_interval`` (default 0.5 s), independent
+        from the grace periods.
         """
-        grace = float(getattr(self.config, "prune_stale_robots_after", 5.0) or 0.0)
-        if grace <= 0.0 or not self._robot_sessions:
+        hide_after = float(getattr(self.config, "prune_stale_robots_after", 5.0) or 0.0)
+        if hasattr(self.config, "prune_remove_missing_after"):
+            remove_after = float(
+                getattr(self.config, "prune_remove_missing_after", 1.5) or 0.0
+            )
+        else:
+            # Legacy/mocked config with only prune_stale_robots_after: keep the
+            # old "one grace period" semantics.
+            remove_after = hide_after
+        if (hide_after <= 0.0 and remove_after <= 0.0) or not self._robot_sessions:
             return
         now = time.time()
-        if now < self._next_stale_check:
+        if now < getattr(self, "_next_stale_check", 0.0):
             return
-        self._next_stale_check = now + grace
+        check_interval = float(
+            getattr(self.config, "prune_check_interval", 0.5) or 0.5
+        )
+        self._next_stale_check = now + max(0.1, check_interval)
         removed_any = False
         for topic, session in list(self._robot_sessions.items()):
             try:
-                last_seen = self._session_last_msg_time(session) or session.created_ts
-                if last_seen and now - last_seen < grace:
-                    continue
-                if self._session_has_publisher(session):
-                    self._set_session_stale_hidden(session, True)
-                    continue
-                logger.warning(
-                    "Removing robot %s: no publisher on %s (simulation stopped?)",
-                    topic,
-                    topic,
+                last_seen = max(
+                    self._session_last_msg_time(session) or 0.0,
+                    session.created_ts,
+                    getattr(session, "last_activation_ts", 0.0) or 0.0,
                 )
-                self._destroy_session(topic)
-                removed_any = True
-                if topic in self._discovered_robot_topics:
-                    self._discovered_robot_topics.remove(topic)
-                if topic == self._selected_robot_topic:
-                    self._selected_robot_topic = None
-                for view in list(self._client_views.values()):
-                    if view.switching or view.selected_robot_topic != topic:
+                silent_for = (now - last_seen) if last_seen else float("inf")
+                # Fresh data: no need to query the graph at all (keeps the 100 Hz
+                # update loop cheap).
+                wait_before_check = [
+                    value
+                    for value in (remove_after, hide_after if hide_after > 0 else None)
+                    if value is not None
+                ]
+                if wait_before_check and silent_for < min(wait_before_check):
+                    continue
+                has_publisher = self._session_has_publisher(session)
+                if not has_publisher:
+                    if silent_for < remove_after:
                         continue
-                    self._cleanup_client_control_ui(view)
-                    view.selected_robot_topic = None
+                    logger.warning(
+                        "Removing robot %s: no publisher on %s (simulation stopped?)",
+                        topic,
+                        topic,
+                    )
+                    self._destroy_session(topic)
+                    removed_any = True
+                    if topic in self._discovered_robot_topics:
+                        self._discovered_robot_topics.remove(topic)
+                    if topic == self._selected_robot_topic:
+                        self._selected_robot_topic = None
+                    for view in list(self._client_views.values()):
+                        if view.switching or view.selected_robot_topic != topic:
+                            continue
+                        self._cleanup_client_control_ui(view)
+                        view.selected_robot_topic = None
+                    continue
+                if hide_after > 0.0 and silent_for >= hide_after:
+                    self._set_session_stale_hidden(session, True)
             except Exception as e:
                 # Keep checking the remaining sessions.
                 logger.error(
@@ -2685,6 +3267,248 @@ class ROS2ViserVisualizer:
             if name in actuated
         }
     
+    # ------------------------------------------------------------------
+    # Periodic discovery while nothing is loaded
+    # ------------------------------------------------------------------
+    def _auto_discover_config_interval(self) -> float:
+        try:
+            return max(0.0, float(getattr(self.config, "auto_discover_interval", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _wbc_watch_interval(self) -> float:
+        try:
+            return max(
+                0.0, float(getattr(self.config, "wbc_mode_watch_interval", 0.0) or 0.0)
+            )
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _wbc_reload_timeout(self) -> float:
+        try:
+            return max(
+                0.0, float(getattr(self.config, "wbc_mode_reload_timeout", 0.0) or 0.0)
+            )
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _auto_discover_scan(self) -> tuple[list[str], list[str]]:
+        """Scan the graph through one persistent dashboard node.
+
+        Returns ``(all_topic_names, robot_description_topics)``. The node is
+        reused across scans so the periodic watch does not churn DDS
+        participants.
+        """
+        snapshot = self._auto_discover_snapshot
+        if snapshot is None:
+            snapshot = GraphSnapshot("ros2_vis_auto_discover").open()
+            self._auto_discover_snapshot = snapshot
+        # Spin briefly so the graph cache sees topics that appeared since the
+        # previous scan, then reuse the same participant for publisher filtering.
+        snapshot.topics(settle_s=0.02, deadline_s=0.1)
+        return snapshot.cached_topic_names(), snapshot.robot_description_topics()
+
+    def _drop_auto_discover_snapshot(self) -> None:
+        snapshot = getattr(self, "_auto_discover_snapshot", None)
+        self._auto_discover_snapshot = None
+        if snapshot is not None:
+            try:
+                snapshot.close()
+            except Exception as e:
+                logger.debug(f"Auto-discovery snapshot close failed: {e}")
+
+    def _auto_discover_tick(self) -> Optional[str]:
+        """One discovery pass; returns the robot topic that should be auto-loaded."""
+        if (
+            not self._running
+            or self._auto_load_suppressed
+            or getattr(self, "_switching_robot", False)
+            or self._robot_sessions
+            or not getattr(self.config, "auto_load_discovered_robot", True)
+        ):
+            return None
+        try:
+            _all_topics, topics = self._auto_discover_scan()
+        except Exception as e:
+            logger.debug(f"Auto-discovery scan failed: {e}")
+            self._drop_auto_discover_snapshot()
+            return None
+
+        current = frozenset(topics)
+        if current != self._last_auto_discover_topics:
+            self._last_auto_discover_topics = current
+            self._discovered_robot_topics = list(topics)
+            logger.info(
+                "Auto-discovery: %d robot_description topic(s): %s",
+                len(topics),
+                topics,
+            )
+            try:
+                self._refresh_robot_pickers()
+            except Exception as e:
+                logger.debug(f"Auto-discovery picker refresh failed: {e}")
+
+        return pick_auto_load_topic(
+            topics,
+            prefer_namespaced_robots=bool(
+                getattr(self.config, "prefer_namespaced_robots", True)
+            ),
+        )
+
+    def _auto_discover_once(self) -> None:
+        """Discovery tick + settle + auto-load request (runs on the watcher thread)."""
+        topic = self._auto_discover_tick()
+        if not topic:
+            return
+        settle = 0.0
+        try:
+            settle = max(0.0, float(getattr(self.config, "auto_load_settle", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            settle = 0.0
+        if settle > 0.0:
+            self._auto_discover_stop.wait(settle)
+        if not self._running or self._auto_discover_stop.is_set():
+            return
+        # Force the session creation below to use a fresh snapshot: controller
+        # topics (WBC/actions/body/head) usually appear shortly after
+        # /robot_description, and an early snapshot made the session non-WBC.
+        self._last_graph_scan_ts = 0.0
+        try:
+            self._discovered_robot_topics = self._scan_robot_description_topics()
+        except Exception as e:
+            logger.debug(f"Auto-load graph refresh failed: {e}")
+        logger.info(
+            "Auto-loading discovered robot %s (no robot was loaded)", topic
+        )
+        try:
+            self._request_robot_switch(topic)
+        except Exception as e:
+            logger.warning(f"Auto-load request failed: {e}")
+
+    def _session_mode_signature(self, session: RobotSession) -> tuple[bool, bool, bool]:
+        return (
+            bool(getattr(session, "is_wbc", False)),
+            bool(getattr(session, "wbc_body_topic", False)),
+            bool(getattr(session, "wbc_head_topic", False)),
+        )
+
+    def _watch_session_modes(self) -> None:
+        """Upgrade a session when WBC topics appear after it was loaded."""
+        timeout = self._wbc_reload_timeout()
+        if timeout <= 0.0 or not self._robot_sessions:
+            return
+        now = time.time()
+        candidates = [
+            session
+            for session in list(self._robot_sessions.values())
+            if now - session.created_ts <= timeout
+            and not getattr(session, "mode_reload_scheduled", False)
+        ]
+        if not candidates:
+            return
+        try:
+            all_topics, _robots = self._auto_discover_scan()
+        except Exception as e:
+            logger.debug(f"WBC mode watch scan failed: {e}")
+            self._drop_auto_discover_snapshot()
+            return
+        for session in candidates:
+            allow_global = bool(
+                getattr(getattr(session.interface, "config", None), "wbc_allow_global_fallback", False)
+            )
+            graph = graph_mode_signature(
+                all_topics,
+                getattr(session, "topic_prefix", ""),
+                allow_global_fallback=allow_global,
+            )
+            current = self._session_mode_signature(session)
+            upgrades = [
+                name
+                for name, graph_flag, session_flag in zip(
+                    ("wbc", "body_joint_topic", "head_joint_topic"), graph, current
+                )
+                if graph_flag and not session_flag
+            ]
+            if not upgrades:
+                continue
+            session.mode_reload_scheduled = True
+            logger.info(
+                "Late WBC mode detected for %s (%s); reloading session",
+                session.robot_description_topic,
+                ", ".join(upgrades),
+            )
+            self._schedule_session_reload(session.robot_description_topic)
+
+    def _schedule_session_reload(self, topic: str) -> None:
+        if getattr(self, "_switching_robot", False):
+            self._pending_mode_reloads.add(topic)
+            return
+        if topic not in self._robot_sessions:
+            return
+        self._destroy_session(topic)
+        try:
+            self._request_robot_switch(topic)
+        except Exception as e:
+            logger.warning(f"WBC mode reload request failed for {topic}: {e}")
+
+    def _auto_discover_loop(self) -> None:
+        auto_interval = self._auto_discover_config_interval()
+        watch_interval = self._wbc_watch_interval()
+        watch_enabled = self._wbc_reload_timeout() > 0.0 and watch_interval > 0.0
+        if auto_interval <= 0.0 and not watch_enabled:
+            return
+        logger.info(
+            "Graph watcher enabled (auto-load every %.1fs; WBC mode watch every "
+            "%.1fs for %.0fs after load)",
+            auto_interval if auto_interval > 0 else 0.0,
+            watch_interval if watch_enabled else 0.0,
+            self._wbc_reload_timeout() if watch_enabled else 0.0,
+        )
+        while self._running and not self._auto_discover_stop.is_set():
+            has_sessions = bool(self._robot_sessions)
+            interval = watch_interval if has_sessions else auto_interval
+            if interval <= 0.0:
+                self._auto_discover_stop.wait(0.5)
+                continue
+            self._auto_discover_stop.wait(interval)
+            if not self._running or self._auto_discover_stop.is_set():
+                break
+            try:
+                if self._robot_sessions:
+                    self._watch_session_modes()
+                else:
+                    self._auto_discover_once()
+            except Exception as e:
+                logger.debug(f"Graph watcher iteration failed: {e}")
+
+    def _start_auto_discovery(self) -> None:
+        watch_enabled = (
+            self._wbc_reload_timeout() > 0.0 and self._wbc_watch_interval() > 0.0
+        )
+        if self._auto_discover_config_interval() <= 0.0 and not watch_enabled:
+            return
+        if self._auto_discover_thread is not None and self._auto_discover_thread.is_alive():
+            return
+        self._auto_discover_stop.clear()
+        self._auto_discover_thread = threading.Thread(
+            target=self._auto_discover_loop,
+            name="ros2-viser-graph-watch",
+            daemon=True,
+        )
+        self._auto_discover_thread.start()
+
+    def _stop_auto_discovery(self) -> None:
+        event = getattr(self, "_auto_discover_stop", None)
+        if event is not None:
+            event.set()
+        thread = getattr(self, "_auto_discover_thread", None)
+        if thread is not None:
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                logger.warning("Graph watcher thread did not stop within 2s")
+            self._auto_discover_thread = None
+        self._drop_auto_discover_snapshot()
+
     def start(self):
         """Start the visualizer with an empty shared scene and optional auto robot load."""
         if self._running:
@@ -2692,12 +3516,20 @@ class ROS2ViserVisualizer:
             return
         
         self._running = True
+        startup_t0 = time.perf_counter()
 
         logger.info(
-            "Stale-robot policy: %.1fs without joint_states/TF → hide (publisher "
-            "alive) or release (publisher gone)",
+            "Stale-robot policy: publisher gone → release after %.1fs; publisher "
+            "alive but silent → hide after %.1fs (checked every %.1fs)",
+            float(getattr(self.config, "prune_remove_missing_after", 1.5) or 0.0),
             float(getattr(self.config, "prune_stale_robots_after", 5.0) or 0.0),
+            float(getattr(self.config, "prune_check_interval", 0.5) or 0.5),
         )
+
+        # Shared scene only (grid + client connect hooks + update loop).
+        # Per-browser GUI is created in on_client_connect. Start the server
+        # first: the browser page can open while the ROS graph is scanned.
+        self._ensure_viser_server()
 
         # Discover robots before browsers connect so pickers are populated.
         self._discovered_robot_topics = self._scan_robot_description_topics()
@@ -2717,24 +3549,48 @@ class ROS2ViserVisualizer:
         else:
             self._selected_robot_topic = None
 
-        # Shared scene only (grid + client connect hooks + update loop).
-        # Per-browser GUI is created in on_client_connect.
-        self._ensure_viser_server()
-
         if self._selected_robot_topic:
             logger.info(
-                f"Auto-loading robot into shared scene: {self._selected_robot_topic}"
+                "Auto-loading robot into shared scene in background: %s",
+                self._selected_robot_topic,
             )
-            # Synchronous load so the model is in the scene before start() returns.
-            # Panels bind later when each browser connects.
-            self._switch_robot(self._selected_robot_topic)
+            # Interface connect + URDF parse + mesh build happen on a worker
+            # thread; the browser page is already served by ViserServer and
+            # panels bind when the session finishes (see _switch_robot's
+            # _bind_waiting_clients).
+            self._request_robot_switch(self._selected_robot_topic)
         else:
             logger.info(
                 "Empty workspace ready. Open the Viser page and select a robot "
                 f"({len(self._discovered_robot_topics)} candidate(s) found)."
             )
-        
+
+        # A browser may have connected while the startup scan was running; its
+        # picker/panels were built from an empty snapshot. Refresh them now.
+        self._refresh_client_views_after_startup()
+        self._start_auto_discovery()
+
+        if os.environ.get("ROS2_VISER_STARTUP_LOG"):
+            logger.info(
+                "[startup] viser.start() took %.3fs (server+scan+schedule; "
+                "robot loads asynchronously)",
+                time.perf_counter() - startup_t0,
+            )
+
         logger.info("✅ Visualizer started successfully")
+
+    def _refresh_client_views_after_startup(self) -> None:
+        for view in list(self._client_views.values()):
+            if view.switching:
+                continue
+            try:
+                self._refresh_client_robot_dropdown(view)
+                session = self._robot_sessions.get(self._selected_robot_topic or "")
+                if session is not None and self._ensure_session_connected(session):
+                    view.selected_robot_topic = self._selected_robot_topic
+                    self._reinitialize_client_panels(view)
+            except Exception as e:
+                logger.debug(f"Client view refresh after startup failed: {e}")
     
     def stop(self):
         """Stop the visualizer and release every resource it created."""
@@ -2743,6 +3599,16 @@ class ROS2ViserVisualizer:
             return
 
         self._running = False
+
+        # Stop the periodic "no robot loaded" scanner before tearing down the
+        # ROS context / sessions.
+        self._stop_auto_discovery()
+
+        # Let an in-flight background auto-load observe _running=False and exit
+        # before sessions/scene handles are destroyed.
+        switch_deadline = time.monotonic() + 10.0
+        while getattr(self, "_switching_robot", False) and time.monotonic() < switch_deadline:
+            time.sleep(0.02)
 
         # Stop the update loop first: it drives the panels we are about to remove.
         if self._update_thread is not None:

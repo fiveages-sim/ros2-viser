@@ -16,7 +16,54 @@ python launch.py
 - 有多台时，在「选择命名空间」里选一台。「空工作空间」不加载模型。
 - 机器人后上线时，点「刷新命名空间列表」。
 
-`launch.py` 把可视化坐标系设为 `world`，画面按 100 Hz 刷新，并一直等待机器人描述。固定基座可以把坐标系留空，模型会固定在场景原点。
+**HUD（误差 / 遥操）**：升级 viser ≥ 1.1 后，HUD 使用官方 **Standalone panel**：每个浏览器有一个
+独立、可拖动/停靠/浮动的 HUD 窗口（默认**悬浮在左上角**，可用 `hud_panel_dock` /
+`hud_panel_float_x/y` 调整），与主功能面板完全分离。viser 1.0.x 没有
+独立面板 API，会退化为侧边栏内的独立折叠块。
+`enable_error_hud` / `enable_teleop_hud` 打开后，面板顶部会出现与 RViz 相同数据源、阈值和颜色的
+卡片：MPC 耗时、双臂/身体/头部位置误差（mm）与姿态误差（deg）、最近 5 秒趋势；
+遥操事件总线（TELEOP/MIRROR/RUN/STICK/GRIP）和 control_input（TARGET/MIRROR/SPD）卡片；
+遥操卡按左右两列对称排布（`L`/`R`、`WAIST L`/`WAIST R`、`GRIP L`/`GRIP R`）。
+`BODY_TRACKING` 时小摇杆控制腰部：左摇杆显示 `WAIST L`（`XY` 或 `ROLL`，由 `body_stick_plane` 决定），
+右摇杆显示 `WAIST R`（`ZYAW` 或 `PYAW`，由 `body_right_stick_plane` 决定）；底盘模式显示
+`CHASSIS`（`XY`/`YAW`），普通模式显示 `STICK L`/`STICK R`。WBC state 晚于 `teleop_mode` 到达时也会
+自动补上腰部语义。
+
+遥操 HUD 只在 **TELEOP ON**（`teleop/mode_state.enabled=true` 且 `update_mode=true`）时显示；
+TELEOP OFF 时整块隐藏（不再显示灰色 `TELEOP OFF` 卡片），事件总线/control_input 两张卡同步隐藏。
+
+误差 HUD 只在 `fsm_state=OCS2(3)` 时显示；遥操卡按 `teleop/mode_state`、`teleop_mode` 的
+enabled/active 显示，颜色与 RViz 一致。数据 10 Hz 刷新，命名空间机器人自动跟随其 namespace。
+注意：独立面板仍是浏览器窗口（不是直接画在 3D 视口上的 overlay）；RViz HUD 的点击事件暂未迁移。
+
+**WBC 模式迟到**：如果机器人连接得比控制器栈早（`/robot_description` 先出现），会话会以
+非 WBC 模式加载；viser 在加载后 30 秒内继续观察图，发现 `/ocs2_wbc_controller/...`
+话题出现后会自动重载该会话，补上 WBC 面板/全身控制。
+
+**没有机器人时自动发现**：启用（默认）后，viser 在「当前没有任何机器人会话」时每 1.5 秒扫描一次
+`*/robot_description`；发现默认工作空间（根命名空间）的机器人、或唯一一个命名空间机器人时自动
+连接并把面板绑定到新浏览器。手动选择「空工作空间」会暂停自动加载（下一次点「刷新」或手动
+选择机器人恢复）。
+
+**旧连接清理 / 新连接速度**：仿真停止后（`robot_description` publisher 消失）约 **1–2 秒**释放旧会话；
+释放旧会话时 picker 会显示“空工作空间”作为占位，但这是**程序化重置**，不会被当成用户手动选择空工作空间，
+自动发现会继续；
+之后新仿真启动时，约 **1.5–2.5 秒**自动发现并连接新机器人（无需手动刷新）。
+
+机器人/仿真重启或浏览器刷新时：旧会话在无数据宽限后自动释放；新会话创建前会重新检查
+ROS 图并校验接口连接；已加载的机器人重新出现在新浏览器里会直接绑定面板，不再重复触发切换。
+
+`launch.py` 先启动 Viser 服务器（浏览器可立即打开），再加载可视化依赖；它把可视化坐标系设为
+`world`、画面按 100 Hz 刷新，并默认一直等待机器人描述。固定基座可以把坐标系留空，模型会固定
+在场景原点。
+
+命令行参数：
+
+```bash
+python launch.py                       # 默认：碰撞网格按需加载
+python launch.py --collision-meshes    # 启动时加载碰撞网格（更慢）
+python launch.py --robot-timeout 10    # 等机器人描述的秒数（0 = 一直等）
+```
 
 ## 界面
 
@@ -72,7 +119,9 @@ OCS2 下可以拖左右臂手柄。
 
 ## 配置
 
-常用项在 `ROS2ViserConfig` 里。不改则使用下表的默认值。`launch.py` 覆盖了其中三项，见上一节。
+常用项在 `ROS2ViserConfig` 里。不改则使用下表的默认值。`launch.py` 静态覆盖
+`visualization_frame` 与 `update_rate` 两项；`robot_description_timeout`、`load_collision_meshes`
+由命令行参数控制（见上一节）。
 
 | 项 | 默认 | 什么时候改 |
 | --- | --- | --- |
@@ -86,7 +135,24 @@ OCS2 下可以拖左右臂手柄。
 | `enable_joint_panel` | 开 | 关掉则不显示关节面板 |
 | `enable_gripper_panel` | 开 | 关掉则不显示夹爪面板 |
 | `enable_end_effector_marker` | 开 | 关掉则不显示拖拽手柄 |
-| `robot_description_timeout` | 30 秒 | 等待机器人描述的时间。`0` 表示一直等 |
+| `robot_description_timeout` | 30 秒 | 等待机器人描述的时间。`0` 表示一直等；launch 默认传 `0` |
+| `load_collision_meshes` | 关 | 启动时是否加载碰撞网格；关掉时首次勾选「显示 Collision」再懒加载 |
+| `auto_discover_interval` | 1.5 秒 | 没有加载机器人时定时扫描 ROS 图的间隔；`0` 关闭 |
+| `auto_load_discovered_robot` | 开 | 扫描到机器人后自动连接（默认工作空间优先；多个命名空间时等用户选择）|
+| `auto_load_settle` | 0.5 秒 | 发现机器人后先观察图多久再连接，等控制器（WBC/action）话题出现 |
+| `wbc_mode_reload_timeout` | 30 秒 | 加载后多久内检测到迟到的 WBC 模式会自动重载会话；`0` 关闭 |
+| `wbc_mode_watch_interval` | 1 秒 | WBC 模式检查间隔 |
+| `enable_error_hud` | 开 | 每个浏览器显示跟踪误差 / MPC HUD（与 RViz TargetErrorDisplay 同步）|
+| `enable_teleop_hud` | 开 | 每个浏览器显示遥操 HUD（与 RViz TeleopModeDisplay 同步）|
+| `hud_rate` | 10 | HUD 刷新频率（Hz）|
+| `hud_panel_dock` | float | 独立 HUD 面板位置：`float`（默认左上角）/ `right` / `left` / 空 |
+| `hud_panel_float_x` | 16 | 悬浮 HUD 距视口左侧的像素 |
+| `hud_panel_float_y` | 16 | 悬浮 HUD 距视口顶部的像素 |
+| `hud_transparent` | 开 | 半透明玻璃 HUD 面板/卡片，3D 画面可见；关掉为纯白卡片 |
+| `hud_panel_width` | 340 | 独立 HUD 面板初始宽度（卡片 min-width 300，防止内容挤压）|
+| `prune_remove_missing_after` | 1.5 秒 | `robot_description` publisher 消失后多久释放旧会话（仿真停了快速清理）|
+| `prune_stale_robots_after` | 5 秒 | publisher 还在但没有数据时，多久隐藏机器人 |
+| `prune_check_interval` | 0.5 秒 | 旧会话清理检查间隔 |
 
 ```python
 from ros2_viser import ROS2ViserVisualizer, ROS2ViserConfig

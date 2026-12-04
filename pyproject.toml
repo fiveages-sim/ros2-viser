@@ -28,7 +28,7 @@ classifiers = [
 keywords = ["robotics", "ros2", "visualization", "viser"]
 dependencies = [
     "ros2-robot-interface",
-    "viser",
+    "viser>=1.1.1",
     "yourdfpy",
     "rclpy",
     "std-msgs",

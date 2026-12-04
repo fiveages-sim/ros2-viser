@@ -315,3 +315,38 @@ def test_snap_guard_ignores_first_option_echo():
 
     assert viz._requested == []
     assert view.selected_robot_topic == ROBOT_A
+
+
+# ----------------------- stale-session reset must not look like an unload pick
+
+
+def test_programmatic_empty_reset_echo_does_not_suppress_auto_load():
+    """Destroying a stale session resets the picker to the empty entry.
+
+    The browser echoes that write; it used to be treated as the user choosing
+    the empty workspace, which switched to \"empty workspace\" and suppressed
+    auto-discovery for the next robot.
+    """
+    viz = _make_visualizer()
+    viz._auto_load_suppressed = False
+    view = _view(topic=None, bound=False)
+    view.robot_dropdown.options = ["", "/g1d"]
+    view.robot_dropdown.value = "/g1d"
+
+    ROS2ViserVisualizer._set_client_robot_dropdown(viz, view, None)
+    assert view.empty_echo_guard_until > time.monotonic()
+
+    viz._on_client_robot_dropdown_changed(view, "")
+
+    assert viz._requested == []
+    assert viz._auto_load_suppressed is False
+
+
+def test_genuine_empty_pick_still_suppresses_auto_load():
+    viz = _make_visualizer()
+    viz._auto_load_suppressed = False
+    view = _view(topic=None, bound=False)
+
+    viz._on_client_robot_dropdown_changed(view, "")
+
+    assert viz._auto_load_suppressed is True

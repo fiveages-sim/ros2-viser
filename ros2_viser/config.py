@@ -40,15 +40,19 @@ class ROS2ViserConfig:
     """
 
     prune_stale_robots_after: float = 5.0
-    """Seconds without any data before a robot is checked for a live publisher.
+    """Seconds of silence before a robot that still has a publisher is hidden.
 
-    When a simulation stops, its ``robot_description`` publisher disappears but
-    the visualizer keeps the cached session (so the robot stays in the scene and
-    its interface keeps spinning). After this grace period the interface is asked
-    whether the topic still has a publisher; if not the session is destroyed and
-    the picker options are refreshed, so the next simulation run starts from a
-    clean scene. Set ``0`` to disable.
+    When a simulation stops but leftover nodes keep the ``robot_description``
+    publisher alive, the robot is hidden after this time. Set ``0`` to disable.
     """
+
+    prune_remove_missing_after: float = 1.5
+    """Seconds of silence before a robot whose ``robot_description`` publisher
+    disappeared is released. Kept short so a stopped simulation is cleaned up
+    quickly; a starting stack that re-advertises the topic wins the race."""
+
+    prune_check_interval: float = 0.5
+    """Seconds between stale-robot checks (independent from the hide grace)."""
 
     visualization_frame: str = ""
     """TF frame used as the Viser scene / world frame for placing the robot root.
@@ -102,6 +106,69 @@ class ROS2ViserConfig:
     language: str = "zh"
     """Language for GUI labels. Options: "zh" (Chinese) or "en" (English). Default: "zh" """
     
+    load_collision_meshes: bool = False
+    auto_discover_interval: float = 1.5
+    """Seconds between graph scans while no robot is loaded (0 disables).
+
+    Only runs while no session is loaded and the user did not explicitly select
+    the empty workspace; when a robot appears it is auto-configured.
+    """
+
+    auto_load_discovered_robot: bool = True
+    """Auto-load a newly discovered robot while none is loaded.
+
+    A root-workspace ``/robot_description`` (the default workspace) is preferred;
+    a single namespaced robot is loaded too, multiple namespaced robots wait for
+    the user to pick one.
+    """
+
+    auto_load_settle: float = 0.5
+    """Seconds to keep watching the graph after discovering a robot before it is
+    connected (lets the controller stack advertise WBC/action topics first)."""
+
+    wbc_mode_reload_timeout: float = 30.0
+    """Seconds after loading a robot during which a late WBC mode upgrade reloads
+    the session (0 disables the mode watch)."""
+
+    wbc_mode_watch_interval: float = 1.0
+    """Seconds between WBC-mode graph checks for freshly loaded robots."""
+
+    enable_error_hud: bool = True
+    """Show the tracking-error / MPC HUD (RViz TargetErrorDisplay parity) in the
+    per-browser GUI."""
+
+    enable_teleop_hud: bool = True
+    """Show the teleop event-bus / control-input HUD (RViz TeleopModeDisplay
+    parity) in the per-browser GUI."""
+
+    hud_rate: float = 10.0
+    """HUD refresh rate in Hz (RViz HUD uses 10 Hz for text/colors)."""
+
+    hud_panel_dock: str = "float"
+    """Where the standalone HUD panel docks: ``float`` (top-left corner, default),
+    ``right``, ``left`` or empty (leave it where the user placed it). Requires
+    viser >= 1.1; older versions fall back to an inline markdown block."""
+
+    hud_panel_float_x: float = 16.0
+    """CSS-pixel X offset when ``hud_panel_dock == "float"`` (from viewport left)."""
+
+    hud_panel_float_y: float = 16.0
+    """CSS-pixel Y offset when ``hud_panel_dock == "float"`` (from viewport top)."""
+
+    hud_panel_width: float = 340.0
+    """Width in CSS pixels of the standalone HUD panel."""
+
+    hud_transparent: bool = True
+    """Make the HUD panel window and cards translucent glass (3D view visible
+    behind), instead of opaque white cards."""
+    """Load collision meshes while parsing the URDF at startup.
+
+    Collision geometry is only needed for the "show collision" display; loading
+    it eagerly costs ~0.2 s of mesh I/O + scene memory per robot. With the
+    default False the collision checkbox still appears when the URDF declares
+    collision geometry and loads meshes on first toggle.
+    """
+
     robot_description_timeout: float = 30.0
     """Timeout in seconds for waiting for robot description from ROS2 topic.
     Set to 0.0 to wait indefinitely (no timeout).

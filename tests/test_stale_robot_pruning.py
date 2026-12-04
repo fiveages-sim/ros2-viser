@@ -41,7 +41,11 @@ def _session(
 
 def _visualizer(*, grace: float = 10.0, sessions=None):
     viz = object.__new__(ROS2ViserVisualizer)
-    viz.config = SimpleNamespace(prune_stale_robots_after=grace)
+    viz.config = SimpleNamespace(
+        prune_stale_robots_after=grace,
+        prune_remove_missing_after=1.5 if grace > 0 else 0.0,
+        prune_check_interval=0.5,
+    )
     viz._robot_sessions = dict(sessions or {})
     viz._client_views = {}
     viz._selected_robot_topic = None
@@ -226,3 +230,77 @@ def test_publisher_probe_without_node_reports_dead():
         )
         is False
     )
+
+
+def test_missing_publisher_is_released_quickly_not_after_hide_grace():
+    """A stopped simulation must be cleaned up without waiting the 5 s hide grace."""
+    fresh = _session(created_ts=time.time() - 0.2)
+    viz = _visualizer(grace=10.0, sessions={TOPIC: fresh})
+    viz._session_has_publisher = lambda session: False
+
+    viz._maybe_prune_stale_sessions()  # younger than prune_remove_missing_after
+
+    assert viz.destroyed == []
+
+    old = _session(created_ts=time.time() - 3.0)
+    viz = _visualizer(grace=10.0, sessions={TOPIC: old})
+    viz._session_has_publisher = lambda session: False
+
+    viz._maybe_prune_stale_sessions()
+
+    assert viz.destroyed == [TOPIC]
+
+
+def test_prune_checks_follow_check_interval():
+    viz = _visualizer(grace=10.0, sessions={TOPIC: _session(created_ts=time.time() - 3.0)})
+    viz._session_has_publisher = lambda session: False
+    viz._next_stale_check = time.time() + 30.0
+
+    viz._maybe_prune_stale_sessions()
+    assert viz.destroyed == []
+
+    viz._next_stale_check = time.time() - 1.0
+    viz._maybe_prune_stale_sessions()
+    assert viz.destroyed == [TOPIC]
+
+
+def test_shared_tf_from_other_robots_does_not_keep_stale_session_alive():
+    """TF liveness must be scoped to this robot's own frames."""
+    from ros2_viser.visualizer import ROS2ViserVisualizer
+
+    class _Iface:
+        def __init__(self):
+            self.tf_frame_last_time = {"other_robot_link": time.time()}
+            self.tf_last_msg_time = time.time()
+
+        def get_last_joint_state_time(self):
+            return None
+
+        def get_last_tf_time(self, frames=None):
+            return max(
+                (self.tf_frame_last_time.get(str(f), 0.0) for f in (frames or [])),
+                default=0.0,
+            )
+
+    session = SimpleNamespace(
+        robot_description_topic=TOPIC,
+        urdf=SimpleNamespace(link_map={"own_link": object()}),
+        urdf_root_link="own_link",
+        interface=_Iface(),
+    )
+    viz = object.__new__(ROS2ViserVisualizer)
+    last = viz._session_last_msg_time(session)
+    assert last == 0.0
+
+
+def test_pruning_does_not_override_an_explicit_empty_workspace_choice():
+    """Only a user choosing the empty workspace may suppress auto-discovery."""
+    viz = _visualizer(sessions={TOPIC: _session(created_ts=time.time() - 3.0)})
+    viz._session_has_publisher = lambda session: False
+    viz._auto_load_suppressed = True
+    viz._refresh_robot_pickers = lambda: None
+
+    viz._maybe_prune_stale_sessions()
+
+    assert viz.destroyed == [TOPIC]
+    assert viz._auto_load_suppressed is True
