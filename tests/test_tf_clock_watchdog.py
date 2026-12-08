@@ -14,6 +14,7 @@ import pytest
 pytest.importorskip("arms_ros2_control_msgs.msg", reason="needs a sourced ROS workspace")
 
 from ros2_robot_interface import ros_interface as ri  # noqa: E402
+from ros2_robot_interface.interface import transforms as transforms_mod  # noqa: E402
 from ros2_robot_interface.ros_interface import ROS2RobotInterface  # noqa: E402
 
 
@@ -173,8 +174,8 @@ def test_reset_releases_old_subscriptions_and_rebuilds(monkeypatch):
             created["buffer_arg"] = buffer
             created["node"] = node
 
-    monkeypatch.setattr(ri, "_ClockWatchTfBuffer", _Buffer)
-    monkeypatch.setattr(ri.tf2_ros, "TransformListener", _Listener)
+    monkeypatch.setattr(transforms_mod, "_ClockWatchTfBuffer", _Buffer)
+    monkeypatch.setattr(transforms_mod.tf2_ros, "TransformListener", _Listener)
 
     iface = _bare_iface()
     iface.tf_listener = old_listener

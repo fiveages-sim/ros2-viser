@@ -12,7 +12,6 @@ import pytest
 
 pytest.importorskip("arms_ros2_control_msgs.msg", reason="needs a sourced ROS workspace")
 
-from ros2_robot_interface import ros_interface as ri  # noqa: E402
 from ros2_robot_interface.ros_interface import ROS2RobotInterface  # noqa: E402
 from ros2_robot_interface.utils import rclpy_context  # noqa: E402
 from ros2_viser import visualizer as viz_module  # noqa: E402
@@ -119,7 +118,7 @@ def test_shutdown_rclpy_is_noop_when_caller_owns_context(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(rclpy_context.rclpy, "try_shutdown", lambda: calls.append(1))
 
-    ri.shutdown_rclpy_if_owned()
+    rclpy_context.shutdown_rclpy_if_owned()
 
     assert calls == []
 
@@ -129,7 +128,7 @@ def test_shutdown_rclpy_releases_owned_context(monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(rclpy_context.rclpy, "try_shutdown", lambda: calls.append(1))
 
-    ri.shutdown_rclpy_if_owned()
+    rclpy_context.shutdown_rclpy_if_owned()
 
     assert calls == [1]
     assert rclpy_context.context_is_owned() is False
