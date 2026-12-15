@@ -441,3 +441,37 @@ def test_error_hud_renders_base_row_only_in_base_tracking():
     iface.get_last_tf_time = lambda frames: time.time() - 5.0
     md_stale, _ = telemetry.render()
     assert "State timed out" in md_stale
+
+
+def test_error_hud_skips_right_arm_subscriptions_for_single_arm():
+    import pytest
+
+    pytest.importorskip("geometry_msgs.msg", reason="needs a sourced ROS workspace")
+
+    class _RecordingNode:
+        def __init__(self):
+            self.topics: list[str] = []
+
+        def create_subscription(self, msg_type, topic, cb, qos):
+            self.topics.append(topic)
+            return SimpleNamespace(topic=topic)
+
+        def destroy_subscription(self, sub):
+            pass
+
+    single_node = _RecordingNode()
+    single_iface = SimpleNamespace(robot_node=single_node, right_arm_handler=None)
+    single_hud = ErrorHudTelemetry(single_iface)
+    single_hud.start()
+    assert "left_current_pose" in single_node.topics
+    assert "right_current_pose" not in single_node.topics
+    assert "right_current_target" not in single_node.topics
+    single_hud.close()
+
+    dual_node = _RecordingNode()
+    dual_iface = SimpleNamespace(robot_node=dual_node, right_arm_handler=object())
+    dual_hud = ErrorHudTelemetry(dual_iface)
+    dual_hud.start()
+    assert "right_current_pose" in dual_node.topics
+    assert "right_current_target" in dual_node.topics
+    dual_hud.close()

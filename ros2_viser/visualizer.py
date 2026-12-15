@@ -9,7 +9,7 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from io import StringIO
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 import numpy as np
 import viser
@@ -81,6 +81,7 @@ def graph_has_right_arm_cartesian(
     topic_prefix: str = "",
     *,
     allow_global_fallback: bool = False,
+    has_publisher: Optional[Callable[[str], bool]] = None,
 ) -> bool:
     """True when right-arm Cartesian pose/target topics exist for this robot."""
     available = set(topics or [])
@@ -88,9 +89,11 @@ def graph_has_right_arm_cartesian(
 
     def present(name: str) -> bool:
         scoped = f"{prefix}{name}" if prefix else name
-        if scoped in available:
+        if scoped in available and (has_publisher is None or has_publisher(scoped)):
             return True
-        return bool(allow_global_fallback and name in available)
+        if allow_global_fallback and name in available:
+            return has_publisher is None or has_publisher(name)
+        return False
 
     return present("/right_current_pose") or present("/right_target")
 
@@ -327,6 +330,7 @@ class ROS2ViserVisualizer:
         self._auto_discover_snapshot: Optional[GraphSnapshot] = None
         self._auto_load_suppressed: bool = False
         self._pending_mode_reloads: set[str] = set()
+        self._attempted_mode_upgrades: dict[str, set[str]] = {}
         self._last_auto_discover_topics: frozenset[str] = frozenset()
         self._selected_robot_topic: Optional[str] = None
         self._robot_dropdown: Optional[viser.GuiDropdownHandle] = None
@@ -1133,6 +1137,9 @@ class ROS2ViserVisualizer:
 
     def _refresh_robot_dropdown(self, *, select_topic: Optional[str] = None) -> None:
         """Refresh discovered robots and update the dropdown options."""
+        attempted = getattr(self, "_attempted_mode_upgrades", None)
+        if attempted is not None:
+            attempted.clear()
         self._discovered_robot_topics = self._scan_robot_description_topics()
         self._prune_root_robot_sessions()
         if select_topic is not None:
@@ -2826,6 +2833,9 @@ class ROS2ViserVisualizer:
 
     def _on_client_refresh_robots(self, view: ClientView) -> None:
         self._auto_load_suppressed = False
+        attempted = getattr(self, "_attempted_mode_upgrades", None)
+        if attempted is not None:
+            attempted.clear()
         self._discovered_robot_topics = self._scan_robot_description_topics()
         self._prune_root_robot_sessions()
         # Explicit refresh also releases/hides robots whose publisher is gone.
@@ -3523,6 +3533,9 @@ class ROS2ViserVisualizer:
                         topic,
                     )
                     self._destroy_session(topic)
+                    attempted = getattr(self, "_attempted_mode_upgrades", None)
+                    if attempted is not None:
+                        attempted.pop(topic, None)
                     removed_any = True
                     if topic in self._discovered_robot_topics:
                         self._discovered_robot_topics.remove(topic)
@@ -3724,6 +3737,26 @@ class ROS2ViserVisualizer:
             logger.debug(f"WBC mode watch scan failed: {e}")
             self._drop_auto_discover_snapshot()
             return
+
+        snapshot = getattr(self, "_auto_discover_snapshot", None)
+        snap_node = getattr(snapshot, "node", None) if snapshot is not None else None
+        count_pubs = getattr(snap_node, "count_publishers", None)
+        if callable(count_pubs):
+            def _has_pub(topic_name: str) -> bool:
+                try:
+                    return int(count_pubs(topic_name)) > 0
+                except Exception:
+                    return False
+
+            has_publisher: Optional[Callable[[str], bool]] = _has_pub
+        else:
+            has_publisher = None
+
+        attempted_map = getattr(self, "_attempted_mode_upgrades", None)
+        if attempted_map is None:
+            attempted_map = {}
+            self._attempted_mode_upgrades = attempted_map
+
         for session in candidates:
             allow_global = bool(
                 getattr(getattr(session.interface, "config", None), "wbc_allow_global_fallback", False)
@@ -3745,6 +3778,7 @@ class ROS2ViserVisualizer:
                 all_topics,
                 getattr(session, "topic_prefix", ""),
                 allow_global_fallback=allow_global,
+                has_publisher=has_publisher,
             )
             session_has_right_arm = bool(
                 getattr(
@@ -3755,8 +3789,11 @@ class ROS2ViserVisualizer:
             )
             if graph_right_arm and not session_has_right_arm:
                 upgrades.append("right_arm")
+            attempted = attempted_map.get(session.robot_description_topic, set())
+            upgrades = [u for u in upgrades if u not in attempted]
             if not upgrades:
                 continue
+            attempted_map.setdefault(session.robot_description_topic, set()).update(upgrades)
             session.mode_reload_scheduled = True
             logger.info(
                 "Late robot mode/dual-arm detected for %s (%s); reloading session",

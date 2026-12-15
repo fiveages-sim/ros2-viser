@@ -247,3 +247,59 @@ def test_schedule_session_reload_invalidates_graph_snapshot():
     assert viz._last_graph_scan_ts == 0.0
     assert viz._last_graph_topics is None
     assert viz._last_graph_actions is None
+
+
+def test_graph_has_right_arm_cartesian_checks_publisher_presence():
+    assert (
+        graph_has_right_arm_cartesian(
+            ["/right_current_pose"],
+            "",
+            has_publisher=lambda t: False,
+        )
+        is False
+    )
+    assert (
+        graph_has_right_arm_cartesian(
+            ["/right_current_pose"],
+            "",
+            has_publisher=lambda t: t == "/right_current_pose",
+        )
+        is True
+    )
+
+
+def test_mode_watch_ignores_subscriber_only_right_arm_and_breaks_reload_loops():
+    snapshot = SimpleNamespace(
+        node=SimpleNamespace(count_publishers=lambda topic: 0)
+    )
+    viz = _visualizer(
+        _robot_sessions={},
+        _wbc_reload_timeout=lambda: 30.0,
+        _auto_discover_snapshot=snapshot,
+        _auto_discover_scan=lambda: (
+            ["/right_current_pose", "/right_current_target"],
+            ["/robot_description"],
+        ),
+    )
+    session1 = _FakeSession("/robot_description", is_wbc=False)
+    session1.has_right_arm = False
+    viz._robot_sessions = {"/robot_description": session1}
+    reloads: list[str] = []
+    viz._schedule_session_reload = lambda topic: reloads.append(topic)
+
+    viz._watch_session_modes()
+    assert reloads == []
+
+    # Even if a publisher check is absent or transient, a second session created
+    # without right_arm must not trigger an infinite reload loop for the same key.
+    viz._auto_discover_snapshot = None
+    viz._attempted_mode_upgrades = {}
+    viz._watch_session_modes()
+    assert reloads == ["/robot_description"]
+
+    # Recreated session still has has_right_arm=False and mode_reload_scheduled=False.
+    session2 = _FakeSession("/robot_description", is_wbc=False)
+    session2.has_right_arm = False
+    viz._robot_sessions = {"/robot_description": session2}
+    viz._watch_session_modes()
+    assert reloads == ["/robot_description"]

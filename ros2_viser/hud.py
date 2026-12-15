@@ -327,7 +327,10 @@ class ErrorHudTelemetry:
         node = getattr(self._interface, "robot_node", None)
         if node is None:
             return
+        has_right_arm = getattr(self._interface, "right_arm_handler", None) is not None
         for topic, row, side in self._TOPICS:
+            if row == 1 and not has_right_arm:
+                continue
             try:
                 sub = node.create_subscription(
                     PoseStamped,
