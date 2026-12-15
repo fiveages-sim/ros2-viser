@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+import viser.transforms as vtf
 
 pytest.importorskip(
     "arms_ros2_control_msgs.msg", reason="needs a sourced ROS workspace"
@@ -13,6 +16,7 @@ pytest.importorskip(
 
 from ros2_robot_interface.utils.joint_history import JointStateHistory  # noqa: E402
 from ros2_viser.render_sync import (  # noqa: E402
+    FastUrdfUpdater,
     RenderClockSync,
     joint_cfgs_close,
     poses_close,
@@ -198,3 +202,211 @@ def test_update_session_scene_batches_atomically_and_skips_unchanged():
     viz._update_session_scene(session, wall_now=1.016)
     assert atomic_entries == 1
     assert len(urdf_updates) == 1
+
+
+def _origin_matrix(rpy: tuple[float, float, float], xyz: tuple[float, float, float]) -> np.ndarray:
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = vtf.SO3.from_rpy_radians(*rpy).as_matrix()
+    mat[:3, 3] = np.asarray(xyz, dtype=np.float64)
+    return mat
+
+
+def _joint_stub(
+    name: str,
+    jtype: str,
+    *,
+    origin=None,
+    axis=None,
+    mimic=None,
+):
+    return SimpleNamespace(name=name, type=jtype, origin=origin, axis=axis, mimic=mimic)
+
+
+def test_fast_urdf_updater_matches_urdf_kinematics_and_dedups_per_joint():
+    r_origin = _origin_matrix((0.3, -0.2, 0.5), (0.1, -0.2, 0.3))
+    c_origin = _origin_matrix((0.0, 0.7, -0.4), (0.0, 0.0, 0.2))
+    p_origin = _origin_matrix((-0.4, 0.1, 0.9), (0.2, 0.3, -0.1))
+    m_origin = _origin_matrix((0.2, 0.4, -0.6), (-0.05, 0.15, 0.25))
+
+    joints = [
+        _joint_stub("fixed_base", "fixed", origin=r_origin),
+        _joint_stub("arm_rev", "revolute", origin=r_origin, axis=[0.0, 1.0, 1.0]),
+        _joint_stub("wheel_cont", "continuous", origin=c_origin, axis=[0.0, 0.0, 1.0]),
+        _joint_stub("finger_pris", "prismatic", origin=p_origin, axis=[1.0, 2.0, 0.0]),
+        _joint_stub(
+            "finger_mimic",
+            "prismatic",
+            origin=m_origin,
+            axis=[0.0, 0.0, -1.0],
+            mimic=SimpleNamespace(joint="finger_pris", multiplier=-0.5, offset=0.02),
+        ),
+    ]
+    # Duplicate list simulating visual + collision joint frames in ViserUrdf.
+    joint_map_values = joints + joints
+    frames = [SimpleNamespace(wxyz=(1.0, 0.0, 0.0, 0.0), position=(0.0, 0.0, 0.0)) for _ in joint_map_values]
+    scale = 2.0
+    urdf_vis = SimpleNamespace(_joint_map_values=joint_map_values, _joint_frames=frames, _scale=scale)
+
+    updater = FastUrdfUpdater.from_viser_urdf(urdf_vis)
+    assert updater is not None
+
+    cfg1 = {"arm_rev": 0.42, "wheel_cont": -1.35, "finger_pris": 0.04}
+    batch1 = updater.prepare(cfg1)
+    assert len(batch1[0]) == 4  # 2 revolute/continuous * (visual + collision)
+    assert len(batch1[1]) == 4  # 2 prismatic (actuated + mimic) * 2
+    updater.apply(batch1)
+
+    # Analytical reference T = origin @ delta(axis, q)
+    def expected_rot(origin_m, axis_v, q):
+        ax = np.asarray(axis_v, dtype=np.float64)
+        ax = ax / np.linalg.norm(ax)
+        rot_m = origin_m[:3, :3] @ vtf.SO3.exp(ax * q).as_matrix()
+        return tuple(float(v) for v in vtf.SO3.from_matrix(rot_m).wxyz)
+
+    def expected_pos(origin_m, axis_v, q):
+        ax = np.asarray(axis_v, dtype=np.float64)
+        ax = ax / np.linalg.norm(ax)
+        t = origin_m[:3, 3] + origin_m[:3, :3] @ (ax * q)
+        return tuple(float(v) for v in (t * scale))
+
+    for offset in (0, len(joints)):
+        # Fixed joint frame stays untouched.
+        assert frames[offset + 0].wxyz == (1.0, 0.0, 0.0, 0.0)
+        assert frames[offset + 0].position == (0.0, 0.0, 0.0)
+        # Revolute
+        dot_rev = abs(sum(a * b for a, b in zip(frames[offset + 1].wxyz, expected_rot(r_origin, [0, 1, 1], 0.42))))
+        assert 1.0 - dot_rev < 1e-12
+        # Continuous
+        dot_cont = abs(sum(a * b for a, b in zip(frames[offset + 2].wxyz, expected_rot(c_origin, [0, 0, 1], -1.35))))
+        assert 1.0 - dot_cont < 1e-12
+        # Prismatic + mimic
+        assert frames[offset + 3].position == pytest.approx(expected_pos(p_origin, [1, 2, 0], 0.04), abs=1e-12)
+        mimic_q = 0.04 * (-0.5) + 0.02
+        assert frames[offset + 4].position == pytest.approx(expected_pos(m_origin, [0, 0, -1], mimic_q), abs=1e-12)
+
+    # Second prepare where only arm_rev moves skips continuous & prismatic handles.
+    cfg2 = {"arm_rev": 0.65, "wheel_cont": -1.35, "finger_pris": 0.04}
+    batch2 = updater.prepare(cfg2)
+    assert len(batch2[0]) == 2  # only arm_rev visual + collision
+    assert len(batch2[1]) == 0
+
+
+def test_fast_urdf_updater_unsupported_types_and_cache_invalidation():
+    mock_vis = SimpleNamespace(update_cfg=lambda cfg: None)
+    assert FastUrdfUpdater.from_viser_urdf(mock_vis) is None
+
+    floating_vis = SimpleNamespace(
+        _joint_map_values=[_joint_stub("root", "floating")],
+        _joint_frames=[SimpleNamespace(wxyz=(1, 0, 0, 0), position=(0, 0, 0))],
+        _scale=1.0,
+    )
+    assert FastUrdfUpdater.from_viser_urdf(floating_vis) is None
+
+    # Cache invalidates when session.urdf_vis is replaced.
+    vis_a = SimpleNamespace(
+        _joint_map_values=[_joint_stub("j1", "revolute")],
+        _joint_frames=[SimpleNamespace(wxyz=(1, 0, 0, 0), position=(0, 0, 0))],
+        _scale=1.0,
+    )
+    vis_b = SimpleNamespace(
+        _joint_map_values=[_joint_stub("j2", "revolute")],
+        _joint_frames=[SimpleNamespace(wxyz=(1, 0, 0, 0), position=(0, 0, 0))],
+        _scale=1.0,
+    )
+    session = SimpleNamespace(urdf_vis=vis_a)
+    u1 = ROS2ViserVisualizer._get_fast_urdf_updater(session)
+    assert u1 is not None and u1.urdf_vis is vis_a
+    assert ROS2ViserVisualizer._get_fast_urdf_updater(session) is u1
+    session.urdf_vis = vis_b
+    u2 = ROS2ViserVisualizer._get_fast_urdf_updater(session)
+    assert u2 is not None and u2 is not u1 and u2.urdf_vis is vis_b
+
+
+def test_update_session_scene_prepares_outside_atomic_and_flushes():
+    events: list[str] = []
+    flushes = 0
+    in_atomic = False
+
+    @contextlib.contextmanager
+    def _atomic():
+        nonlocal in_atomic
+        in_atomic = True
+        events.append("atomic_enter")
+        try:
+            yield
+        finally:
+            events.append("atomic_exit")
+            in_atomic = False
+
+    def _flush():
+        nonlocal flushes
+        flushes += 1
+        events.append("flush")
+
+    frame = SimpleNamespace(wxyz=(1.0, 0.0, 0.0, 0.0), position=(0.0, 0.0, 0.0))
+    urdf_vis = SimpleNamespace(
+        _joint_map_values=[_joint_stub("j1", "revolute", axis=[0.0, 0.0, 1.0])],
+        _joint_frames=[frame],
+        _scale=1.0,
+        update_cfg=lambda cfg: events.append("slow_fallback"),
+    )
+    session = SimpleNamespace(
+        robot_description_topic="/robot_description",
+        urdf_root_link="base_footprint",
+        urdf_actuated_joint_names=["j1"],
+        robot_base_frame=SimpleNamespace(position=(0.0, 0.0, 0.0), wxyz=(1.0, 0.0, 0.0, 0.0)),
+        urdf_vis=urdf_vis,
+        interface=SimpleNamespace(
+            is_connected=True,
+            robot_node=object(),
+            config=SimpleNamespace(joint_states_topic="/joint_states", namespace=""),
+            get_latest_joint_state_stamp_ns=lambda: 0,
+            get_joint_state=lambda: {"names": ["j1"], "positions": [0.5]},
+            sample_joint_positions=lambda q_ns, joint_names=None: {"j1": 0.5},
+        ),
+        base_tf_ok=True,
+        joint_state_ok=True,
+        last_data_ts=0.0,
+        stale_hidden=False,
+        render_sync=RenderClockSync(render_delay_sec=0.0),
+        last_base_pose=None,
+        last_joint_cfg=None,
+        last_render_stamp_ns=None,
+        clock_mismatch_warned=False,
+    )
+
+    updater = ROS2ViserVisualizer._get_fast_urdf_updater(session)
+    assert updater is not None
+    orig_prepare = updater.prepare
+    orig_apply = updater.apply
+
+    def _wrapped_prepare(*args, **kwargs):
+        assert in_atomic is False
+        events.append("prepare")
+        return orig_prepare(*args, **kwargs)
+
+    def _wrapped_apply(*args, **kwargs):
+        assert in_atomic is True
+        events.append("apply")
+        return orig_apply(*args, **kwargs)
+
+    updater.prepare = _wrapped_prepare
+    updater.apply = _wrapped_apply
+
+    viz = object.__new__(ROS2ViserVisualizer)
+    viz.config = SimpleNamespace(render_delay_sec=0.03)
+    viz._selected_viz_frame = "base_footprint"
+    viz.server = SimpleNamespace(atomic=_atomic, flush=_flush)
+    viz.ros2_interface = None
+    viz._set_session_stale_hidden = lambda s, h: None
+
+    viz._update_session_scene(session, wall_now=1.0)
+    assert flushes == 1
+    assert events == ["prepare", "atomic_enter", "apply", "atomic_exit", "flush"]
+    assert frame.wxyz[3] == pytest.approx(math.sin(0.25), abs=1e-12)
+
+    # Unchanged second tick does not flush or enter atomic.
+    events.clear()
+    viz._update_session_scene(session, wall_now=1.016)
+    assert flushes == 1
+    assert events == []

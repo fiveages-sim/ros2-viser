@@ -193,11 +193,25 @@ class EndEffectorMarkerManager:
         self._last_tf_warn_time: float = 0.0
         self._suppress_marker_send_until: float = 0.0
         self._render_stamp_ns: Optional[int] = None
+        self._last_update_mutated: bool = False
         
         self._marker_publish_mode_dropdown: Optional[viser.GuiDropdownHandle] = None
         self._send_marker_pose_button: Optional[viser.GuiButtonHandle] = None
         
         self._initialized = False
+
+    @property
+    def last_update_mutated(self) -> bool:
+        """Whether the most recent ``update()`` mutated any Viser scene handle."""
+        return bool(getattr(self, "_last_update_mutated", False))
+
+    def _set_handle_visible(self, handle: Any, visible: bool) -> None:
+        if handle is None:
+            return
+        target = bool(visible)
+        if getattr(handle, "visible", None) != target:
+            handle.visible = target
+            self._last_update_mutated = True
 
     def _warn_tf_limited(self, message: str, *args) -> None:
         now = time.time()
@@ -401,6 +415,7 @@ class EndEffectorMarkerManager:
         
         This should be called periodically from the update loop.
         """
+        self._last_update_mutated = False
         if not self.config.enable_end_effector_marker:
             return
         
@@ -432,21 +447,26 @@ class EndEffectorMarkerManager:
                     if base_needs_init:
                         self._init_base_marker()
                     self._initialized = True
+                    self._last_update_mutated = True
                 except Exception as e:
                     logger.warning(f"Error initializing end-effector markers: {e}", exc_info=True)
         else:
             if self._left_ee_marker is None and ros2_interface.left_arm_handler is not None:
                 self._init_single_ee_marker("left")
+                self._last_update_mutated = True
             if self._right_ee_marker is None and ros2_interface.right_arm_handler is not None:
                 self._init_single_ee_marker("right")
+                self._last_update_mutated = True
             holonomic = self._base_marker_is_holonomic()
             if self._base_marker is None and self._base_marker_supported():
                 self._init_base_marker()
+                self._last_update_mutated = True
             elif self._base_marker is not None and self._base_marker_holonomic != holonomic:
                 safe_remove(self._base_marker, label="base marker")
                 self._base_marker = None
                 self._last_base_marker_pose = None
                 self._base_marker_holonomic = None
+                self._last_update_mutated = True
                 if self._base_marker_supported():
                     self._init_base_marker()
         
@@ -478,6 +498,7 @@ class EndEffectorMarkerManager:
             self._pending_head_pose = None
             self._pending_base_pose = None
             self._reset_marker_positions()
+            self._last_update_mutated = True
             # Ignore drag/send for a short window so enter-reset cannot publish.
             self._suppress_marker_send_until = time.time() + 0.4
         else:
@@ -485,14 +506,17 @@ class EndEffectorMarkerManager:
                 self._pending_body_pose = None
                 self._reset_body_or_head_marker_position("body")
                 self._suppress_marker_send_until = time.time() + 0.3
+                self._last_update_mutated = True
             if entering_head:
                 self._pending_head_pose = None
                 self._reset_body_or_head_marker_position("head")
                 self._suppress_marker_send_until = time.time() + 0.3
+                self._last_update_mutated = True
             if entering_base:
                 self._pending_base_pose = None
                 self._reset_base_marker_position()
                 self._suppress_marker_send_until = time.time() + 0.3
+                self._last_update_mutated = True
 
         self._last_fsm_mode = is_ocs2
         self._last_body_tracking = show_body
@@ -524,6 +548,8 @@ class EndEffectorMarkerManager:
             self._pending_right_pose = None
 
         target_pose_updated = self._update_markers_from_target_poses()
+        if target_pose_updated:
+            self._last_update_mutated = True
         suppress_send = time.time() < getattr(self, "_suppress_marker_send_until", 0.0)
 
         # Process left arm marker
@@ -633,20 +659,17 @@ class EndEffectorMarkerManager:
             )
 
             if handler is None:
-                if axes is not None:
-                    axes.visible = False
+                self._set_handle_visible(axes, False)
                 continue
 
             if not self._arm_marker_enabled(arm):
                 # Disabled arm: no interactive marker, so no target axes either.
-                if axes is not None:
-                    axes.visible = False
+                self._set_handle_visible(axes, False)
                 continue
 
             target_pose = handler.get_target_pose()
             if target_pose is None or not self._show_current_target_axes:
-                if axes is not None:
-                    axes.visible = False
+                self._set_handle_visible(axes, False)
                 if arm == "left":
                     self._last_left_current_target_display = None
                 else:
@@ -681,8 +704,7 @@ class EndEffectorMarkerManager:
                 attached_to_urdf_link=False,
             )
             if converted is None:
-                if axes is not None:
-                    axes.visible = False
+                self._set_handle_visible(axes, False)
                 continue
             position, wxyz = converted
 
@@ -692,6 +714,7 @@ class EndEffectorMarkerManager:
             axes.position = position
             axes.wxyz = wxyz
             axes.visible = True
+            self._last_update_mutated = True
             copied = self._copy_pose(target_pose)
             if arm == "left":
                 self._last_left_current_target_display = copied
@@ -703,14 +726,12 @@ class EndEffectorMarkerManager:
     def _update_base_current_target_axes(self, *, force: bool = False) -> None:
         base_axes = getattr(self, "_base_current_target_axes", None)
         if not self._show_current_target_axes or not self._should_show_base_marker():
-            if base_axes is not None:
-                base_axes.visible = False
+            self._set_handle_visible(base_axes, False)
             return
         iface = self.ros2_interface
         target_pose = getattr(iface, "base_current_target_pose", None)
         if target_pose is None:
-            if base_axes is not None:
-                base_axes.visible = False
+            self._set_handle_visible(base_axes, False)
             self._last_base_current_target_display = None
             return
         frame_id = (
@@ -737,14 +758,14 @@ class EndEffectorMarkerManager:
             frame_id, position, wxyz, attached_to_urdf_link=False
         )
         if converted is None:
-            if base_axes is not None:
-                base_axes.visible = False
+            self._set_handle_visible(base_axes, False)
             return
         axes = self._ensure_current_target_axes("base")
         if axes is None:
             return
         axes.position, axes.wxyz = converted
         axes.visible = True
+        self._last_update_mutated = True
         self._last_base_current_target_display = self._copy_pose(target_pose)
     
     def _store_last_marker_pose(self, kind: str, pose: Tuple) -> None:
@@ -1822,10 +1843,8 @@ class EndEffectorMarkerManager:
         """Update marker visibility based on FSM / WBC tracking state."""
         left_visible = is_ocs2 and self._arm_marker_enabled("left")
         right_visible = is_ocs2 and self._arm_marker_enabled("right")
-        if self._left_ee_marker is not None:
-            self._left_ee_marker.visible = left_visible
-        if self._right_ee_marker is not None:
-            self._right_ee_marker.visible = right_visible
+        self._set_handle_visible(self._left_ee_marker, left_visible)
+        self._set_handle_visible(self._right_ee_marker, right_visible)
         self._log_arm_marker_visibility(left_visible, right_visible)
         if show_body is None:
             show_body = self._should_show_body_marker()
@@ -1833,13 +1852,9 @@ class EndEffectorMarkerManager:
             show_head = self._should_show_head_marker()
         if show_base is None:
             show_base = self._should_show_base_marker()
-        if self._body_marker is not None:
-            self._body_marker.visible = bool(show_body)
-        if self._head_marker is not None:
-            self._head_marker.visible = bool(show_head)
-        base_marker = getattr(self, "_base_marker", None)
-        if base_marker is not None:
-            base_marker.visible = bool(show_base)
+        self._set_handle_visible(self._body_marker, bool(show_body))
+        self._set_handle_visible(self._head_marker, bool(show_head))
+        self._set_handle_visible(getattr(self, "_base_marker", None), bool(show_base))
 
     def _log_arm_marker_visibility(self, left_visible: bool, right_visible: bool) -> None:
         """Log arm marker show/hide transitions once (avoids per-tick spam)."""

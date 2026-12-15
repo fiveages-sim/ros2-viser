@@ -22,7 +22,7 @@ from ros2_robot_interface.utils.rclpy_context import shutdown_rclpy_if_owned
 from ros2_robot_interface.utils.topic_namespace import topic_prefix_from_robot_description
 from .config import ROS2ViserConfig
 from .hud import SessionHud
-from .render_sync import RenderClockSync, joint_cfgs_close, poses_close
+from .render_sync import FastUrdfUpdater, RenderClockSync, joint_cfgs_close, poses_close
 from .scene_utils import safe_remove
 from .end_effector_marker import EndEffectorMarkerManager
 from .i18n import get_translator, set_global_language
@@ -167,6 +167,8 @@ class RobotSession:
     last_joint_cfg: Optional[Dict[str, float]] = None
     last_render_stamp_ns: Optional[int] = None
     clock_mismatch_warned: bool = False
+    fast_urdf_updater: Optional[FastUrdfUpdater] = None
+    _fast_urdf_checked_vis: Optional[object] = None
 
 
 @dataclass
@@ -1007,6 +1009,25 @@ class ROS2ViserVisualizer:
         if callable(atomic_fn):
             return atomic_fn()
         return contextlib.nullcontext()
+
+    @staticmethod
+    def _flush_handle(handle: object) -> None:
+        flush_fn = getattr(handle, "flush", None)
+        if callable(flush_fn):
+            try:
+                flush_fn()
+            except Exception as e:
+                logger.debug("Viser flush failed: %s", e)
+
+    @staticmethod
+    def _get_fast_urdf_updater(session: RobotSession) -> Optional[FastUrdfUpdater]:
+        urdf_vis = getattr(session, "urdf_vis", None)
+        if urdf_vis is None:
+            return None
+        if getattr(session, "_fast_urdf_checked_vis", None) is not urdf_vis:
+            session.fast_urdf_updater = FastUrdfUpdater.from_viser_urdf(urdf_vis)
+            session._fast_urdf_checked_vis = urdf_vis
+        return getattr(session, "fast_urdf_updater", None)
 
     @staticmethod
     def _transform_stamp_ns(transform: object) -> int:
@@ -2556,6 +2577,10 @@ class ROS2ViserVisualizer:
         session.robot_base_frame = robot_base_frame
         session.urdf_vis = urdf_vis
         session.urdf_root_link = urdf_root_link
+        session.last_base_pose = None
+        session.last_joint_cfg = None
+        session.fast_urdf_updater = None
+        session._fast_urdf_checked_vis = None
         if self._active_session_key == session.robot_description_topic:
             self._bind_session(session)
 
@@ -3234,7 +3259,18 @@ class ROS2ViserVisualizer:
         if not (base_dirty or joints_dirty):
             return
 
-        with self._atomic_context(getattr(self, "server", None)):
+        updater: Optional[FastUrdfUpdater] = None
+        prepared = None
+        if joints_dirty:
+            updater = self._get_fast_urdf_updater(session)
+            if updater is not None:
+                prepared = updater.prepare(joint_cfg)
+                if not base_dirty and not prepared[0] and not prepared[1]:
+                    session.last_joint_cfg = dict(joint_cfg)
+                    return
+
+        server = getattr(self, "server", None)
+        with self._atomic_context(server):
             if base_dirty and base_pose is not None:
                 try:
                     session.robot_base_frame.position = base_pose[0]
@@ -3243,8 +3279,12 @@ class ROS2ViserVisualizer:
                 except Exception as e:
                     logger.debug(f"Failed to apply robot base TF pose: {e}")
             if joints_dirty:
-                session.urdf_vis.update_cfg(joint_cfg)
+                if updater is not None and prepared is not None:
+                    updater.apply(prepared)
+                else:
+                    session.urdf_vis.update_cfg(joint_cfg)
                 session.last_joint_cfg = dict(joint_cfg)
+        self._flush_handle(server)
 
     def _update_loop(self):
         """Update all shared robot scenes and each browser's control panels."""
@@ -3306,6 +3346,10 @@ class ROS2ViserVisualizer:
                                     )
                                 with self._atomic_context(view.client):
                                     view.marker_manager.update()
+                                if getattr(
+                                    view.marker_manager, "last_update_mutated", False
+                                ):
+                                    self._flush_handle(view.client)
                             self._update_client_hud(view)
                         except Exception as e:
                             logger.debug(
