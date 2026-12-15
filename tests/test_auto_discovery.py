@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from ros2_viser.config import ROS2ViserConfig
 from ros2_viser.visualizer import (
     ROS2ViserVisualizer,
+    graph_has_right_arm_cartesian,
     graph_mode_signature,
     pick_auto_load_topic,
 )
@@ -182,3 +183,67 @@ def test_mode_watch_ignores_already_wbc_sessions():
     viz._watch_session_modes()
 
     assert reloads == []
+
+
+def test_graph_has_right_arm_cartesian():
+    assert graph_has_right_arm_cartesian(["/right_current_pose"], "") is True
+    assert graph_has_right_arm_cartesian(["/right_target"], "") is True
+    assert graph_has_right_arm_cartesian(["/g2/right_current_pose"], "/g2") is True
+    assert graph_has_right_arm_cartesian(["/right_current_pose"], "/g2") is False
+    assert (
+        graph_has_right_arm_cartesian(
+            ["/right_current_pose"], "/g2", allow_global_fallback=True
+        )
+        is True
+    )
+    assert graph_has_right_arm_cartesian(["/left_current_pose"], "") is False
+
+
+def test_mode_watch_reloads_when_right_arm_appears_late():
+    for is_wbc in (True, False):
+        viz = _visualizer(
+            _robot_sessions={},
+            _wbc_reload_timeout=lambda: 30.0,
+            _auto_discover_scan=lambda: (
+                [
+                    "/ocs2_wbc_controller/target_joint_position",
+                    "/ocs2_wbc_controller/target_joint_position/body",
+                    "/ocs2_wbc_controller/target_joint_position/head",
+                    "/right_current_pose",
+                ],
+                ["/robot_description"],
+            ),
+        )
+        session = _FakeSession("/robot_description", is_wbc=is_wbc)
+        session.wbc_body_topic = is_wbc
+        session.wbc_head_topic = is_wbc
+        session.has_right_arm = False
+        viz._robot_sessions = {"/robot_description": session}
+        reloads: list[str] = []
+        viz._schedule_session_reload = lambda topic: reloads.append(topic)
+
+        viz._watch_session_modes()
+
+        assert reloads == ["/robot_description"]
+        assert session.mode_reload_scheduled is True
+
+
+def test_schedule_session_reload_invalidates_graph_snapshot():
+    destroyed: list[str] = []
+    switched: list[str] = []
+    viz = _visualizer(
+        _robot_sessions={"/robot_description": _FakeSession("/robot_description")},
+        _last_graph_scan_ts=time.monotonic(),
+        _last_graph_topics=["/robot_description"],
+        _last_graph_actions=["/act"],
+        _destroy_session=lambda topic: destroyed.append(topic),
+        _request_robot_switch=lambda topic: switched.append(topic),
+    )
+
+    viz._schedule_session_reload("/robot_description")
+
+    assert destroyed == ["/robot_description"]
+    assert switched == ["/robot_description"]
+    assert viz._last_graph_scan_ts == 0.0
+    assert viz._last_graph_topics is None
+    assert viz._last_graph_actions is None

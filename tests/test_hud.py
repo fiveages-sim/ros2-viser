@@ -399,3 +399,45 @@ def test_teleop_hud_is_hidden_when_teleop_is_off():
     markdown, visible = telemetry.render()
     assert visible is True
     assert "TELEOP" in markdown
+
+
+def test_error_hud_renders_base_row_only_in_base_tracking():
+    iface = _FakeInterface(
+        fsm=3,
+        wbc=SimpleNamespace(
+            left_arm_state=1,
+            right_arm_state=1,
+            body_state=0,
+            head_state=0,
+            base_state=0,
+        ),
+    )
+    telemetry = ErrorHudTelemetry(iface)
+    now = time.monotonic()
+    telemetry._samples[(4, 1)] = _Sample(pose=_pose(0.0, frame="world", yaw_deg=0.0), received=now, valid=True)
+    iface.get_base_current_pose = lambda frame_id=None: SimpleNamespace(
+        position=SimpleNamespace(x=0.003, y=0.004, z=0.5),
+        orientation=SimpleNamespace(
+            x=0.0,
+            y=0.0,
+            z=math.sin(math.radians(2.0) / 2.0),
+            w=math.cos(math.radians(2.0) / 2.0),
+        ),
+    )
+
+    md_locked, _ = telemetry.render()
+    assert "BASE" not in md_locked
+
+    iface.wbc_state.base_state = 2  # BASE_TRACKING
+    md_track, visible = telemetry.render()
+    assert visible is True
+    assert "BASE" in md_track
+    # Planar distance = hypot(3mm, 4mm) = 5.00mm (ignores z=0.5m)
+    assert "5.00" in md_track
+    assert "2.00" in md_track
+
+    # Stale TF should flag "State timed out".
+    iface.config = SimpleNamespace(base_marker_link_name="base_footprint")
+    iface.get_last_tf_time = lambda frames: time.time() - 5.0
+    md_stale, _ = telemetry.render()
+    assert "State timed out" in md_stale

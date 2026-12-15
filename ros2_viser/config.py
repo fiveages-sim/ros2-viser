@@ -67,6 +67,12 @@ class ROS2ViserConfig:
     
     update_rate: float = 30
     """Update rate in Hz."""
+
+    panel_rate: float = 15.0
+    """Sidebar panel refresh rate in Hz (decoupled from 3D scene updates)."""
+
+    render_delay_sec: float = 0.03
+    """Playback buffer (s) aligning dynamic base TF and joint_states timestamps."""
     
     auto_connect: bool = True
     """Whether to automatically connect to ROS2 interface."""

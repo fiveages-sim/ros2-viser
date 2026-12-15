@@ -54,7 +54,7 @@ enabled/active 显示，颜色与 RViz 一致。数据 10 Hz 刷新，命名空�
 ROS 图并校验接口连接；已加载的机器人重新出现在新浏览器里会直接绑定面板，不再重复触发切换。
 
 `launch.py` 先启动 Viser 服务器（浏览器可立即打开），再加载可视化依赖；它把可视化坐标系设为
-`world`、画面按 100 Hz 刷新，并默认一直等待机器人描述。固定基座可以把坐标系留空，模型会固定
+`world`、画面按 60 Hz 刷新，并默认一直等待机器人描述。固定基座可以把坐标系留空，模型会固定
 在场景原点。
 
 命令行参数：
@@ -128,6 +128,8 @@ OCS2 下可以拖左右臂手柄。
 | `visualization_frame` | 空 | 移动底盘设为 `world`、`map` 或 `odom`。空表示模型固定在场景原点 |
 | `robot_description_topic` | `/robot_description` | 指定要打开的那一台。保持默认时，只有一台就自动加载，多台则在界面里选 |
 | `update_rate` | 30 | 画面刷新频率（Hz） |
+| `panel_rate` | 15 | 侧边栏面板刷新频率（Hz），与 3D 渲染解耦 |
+| `render_delay_sec` | 0.03 秒 | 动态底盘时同步 TF 与关节插值的播放缓冲时长（`0` 关闭缓冲） |
 | `language` | `zh` | `zh` 或 `en` |
 | `marker_continuous_publish` | 关 | 打开后拖拽时持续发位姿；关掉则要点发送按钮 |
 | `show_current_target_axes` | 开 | 是否显示双臂当前目标坐标轴 |

@@ -1,6 +1,7 @@
 """End-effector marker manager for draggable pose control."""
 
 import logging
+import math
 import time
 from typing import Optional, Any, Tuple
 
@@ -59,6 +60,25 @@ def _invert_pose(
     return inv_t, inv_q
 
 
+def _project_pose_to_planar(
+    position: Tuple[float, float, float],
+    wxyz: Tuple[float, float, float, float],
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]:
+    """Project an SE3 pose (position, wxyz) to the XY plane with yaw only."""
+    w, x, y, z = (float(v) for v in wxyz)
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if norm > 1e-9:
+        w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    else:
+        w, x, y, z = 1.0, 0.0, 0.0, 0.0
+    yaw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+    half = 0.5 * yaw
+    return (
+        (float(position[0]), float(position[1]), 0.0),
+        (math.cos(half), 0.0, 0.0, math.sin(half)),
+    )
+
+
 class EndEffectorMarkerManager:
     """Manages draggable end-effector markers for pose control.
     
@@ -115,11 +135,14 @@ class EndEffectorMarkerManager:
         self._right_ee_marker: Optional[viser.TransformControlsHandle] = None
         self._body_marker: Optional[viser.TransformControlsHandle] = None
         self._head_marker: Optional[viser.TransformControlsHandle] = None
+        self._base_marker: Optional[viser.TransformControlsHandle] = None
         # Read-only axes for controller ``*_current_target`` (RViz Pose Axes).
         self._left_current_target_axes: Optional[viser.FrameHandle] = None
         self._right_current_target_axes: Optional[viser.FrameHandle] = None
+        self._base_current_target_axes: Optional[viser.FrameHandle] = None
         self._last_left_current_target_display: Optional[Any] = None
         self._last_right_current_target_display: Optional[Any] = None
+        self._last_base_current_target_display: Optional[Any] = None
         self._show_current_target_axes: bool = bool(
             getattr(config, "show_current_target_axes", True)
         )
@@ -130,10 +153,13 @@ class EndEffectorMarkerManager:
         self._last_right_ee_pose: Optional[Tuple] = None
         self._last_body_marker_pose: Optional[Tuple] = None
         self._last_head_marker_pose: Optional[Tuple] = None
+        self._last_base_marker_pose: Optional[Tuple] = None
         self._left_frame_id: Optional[str] = None
         self._right_frame_id: Optional[str] = None
         self._body_frame_id: Optional[str] = None
         self._head_frame_id: Optional[str] = None
+        self._base_frame_id: Optional[str] = None
+        self._base_marker_holonomic: Optional[bool] = None
         self._left_is_urdf_link: bool = False
         self._right_is_urdf_link: bool = False
         self._left_urdf_frame_path: Optional[str] = None
@@ -149,20 +175,24 @@ class EndEffectorMarkerManager:
         self._last_fsm_mode: Optional[bool] = None
         self._last_body_tracking: bool = False
         self._last_head_tracking: bool = False
+        self._last_base_tracking: bool = False
         self._marker_continuous_publish: bool = config.marker_continuous_publish
         self._pending_left_pose: Optional[Tuple] = None
         self._pending_right_pose: Optional[Tuple] = None
         self._pending_body_pose: Optional[Tuple] = None
         self._pending_head_pose: Optional[Tuple] = None
+        self._pending_base_pose: Optional[Tuple] = None
         self._last_left_target_pose: Optional[Any] = None
         self._last_right_target_pose: Optional[Any] = None
         self._last_body_target_pose: Optional[Any] = None
         self._last_head_target_pose: Optional[Any] = None
+        self._last_base_target_pose: Optional[Any] = None
         self._last_marker_update_time: float = 0.0
         self._marker_update_cooldown: float = 0.5
         self._is_sending: bool = False  # Flag to prevent concurrent sends
         self._last_tf_warn_time: float = 0.0
         self._suppress_marker_send_until: float = 0.0
+        self._render_stamp_ns: Optional[int] = None
         
         self._marker_publish_mode_dropdown: Optional[viser.GuiDropdownHandle] = None
         self._send_marker_pose_button: Optional[viser.GuiButtonHandle] = None
@@ -239,6 +269,20 @@ class EndEffectorMarkerManager:
         if self._body_frame_id is None:
             self._body_frame_id = self._marker_base_frame or self._default_pose_frame()
 
+    def _refresh_base_frame_id(self) -> None:
+        iface = self.ros2_interface
+        if iface is None:
+            return
+        base_frame = getattr(iface, "base_current_target_pose_frame_id", None)
+        if base_frame:
+            self._base_frame_id = base_frame
+        elif self._base_frame_id is None:
+            self._base_frame_id = (
+                self._marker_base_frame
+                or self._visualization_frame
+                or self._default_pose_frame()
+            )
+
     def set_scene_context(
         self,
         *,
@@ -280,6 +324,8 @@ class EndEffectorMarkerManager:
                 self._init_body_or_head_marker("body")
             if self._head_marker_supported():
                 self._init_body_or_head_marker("head")
+            if self._base_marker_supported():
+                self._init_base_marker()
             
             self._initialized = True
         except Exception as e:
@@ -321,12 +367,24 @@ class EndEffectorMarkerManager:
             self._head_marker = None
             self._last_head_marker_pose = None
 
-        for axes in (self._left_current_target_axes, self._right_current_target_axes):
+        if self._base_marker is not None:
+            safe_remove(self._base_marker, label="base marker")
+            self._base_marker = None
+            self._last_base_marker_pose = None
+            self._base_marker_holonomic = None
+
+        for axes in (
+            self._left_current_target_axes,
+            self._right_current_target_axes,
+            self._base_current_target_axes,
+        ):
             safe_remove(axes, label="current-target axes")
         self._left_current_target_axes = None
         self._right_current_target_axes = None
+        self._base_current_target_axes = None
         self._last_left_current_target_display = None
         self._last_right_current_target_display = None
+        self._last_base_current_target_display = None
 
         for node in self._arm_frame_nodes.values():
             safe_remove(node, label="arm frame node")
@@ -357,8 +415,9 @@ class EndEffectorMarkerManager:
             right_needs_init = self._right_ee_marker is None and right_handler is not None
             body_needs_init = self._body_marker is None and self._body_marker_supported()
             head_needs_init = self._head_marker is None and self._head_marker_supported()
+            base_needs_init = self._base_marker is None and self._base_marker_supported()
             
-            if left_needs_init or right_needs_init or body_needs_init or head_needs_init:
+            if left_needs_init or right_needs_init or body_needs_init or head_needs_init or base_needs_init:
                 try:
                     if left_needs_init:
                         logger.debug("Initializing left arm marker...")
@@ -370,22 +429,42 @@ class EndEffectorMarkerManager:
                         self._init_body_or_head_marker("body")
                     if head_needs_init:
                         self._init_body_or_head_marker("head")
+                    if base_needs_init:
+                        self._init_base_marker()
                     self._initialized = True
                 except Exception as e:
                     logger.warning(f"Error initializing end-effector markers: {e}", exc_info=True)
+        else:
+            if self._left_ee_marker is None and ros2_interface.left_arm_handler is not None:
+                self._init_single_ee_marker("left")
+            if self._right_ee_marker is None and ros2_interface.right_arm_handler is not None:
+                self._init_single_ee_marker("right")
+            holonomic = self._base_marker_is_holonomic()
+            if self._base_marker is None and self._base_marker_supported():
+                self._init_base_marker()
+            elif self._base_marker is not None and self._base_marker_holonomic != holonomic:
+                safe_remove(self._base_marker, label="base marker")
+                self._base_marker = None
+                self._last_base_marker_pose = None
+                self._base_marker_holonomic = None
+                if self._base_marker_supported():
+                    self._init_base_marker()
         
         is_ocs2 = self._is_ocs2_mode()
         show_body = self._should_show_body_marker()
         show_head = self._should_show_head_marker()
+        show_base = self._should_show_base_marker()
         # Refresh pose frames every tick — init may have run before the first
         # PoseStamped and wrongly frozen frame_id to "base_link" (G1D uses
         # base_footprint; that 0.11m offset alone makes the hand jump).
         self._refresh_arm_frame_ids()
         self._refresh_body_head_frame_ids()
+        self._refresh_base_frame_id()
 
         entering_ocs2 = is_ocs2 and self._last_fsm_mode is False
         entering_body = show_body and not self._last_body_tracking
         entering_head = show_head and not self._last_head_tracking
+        entering_base = show_base and not self._last_base_tracking
         if entering_ocs2:
             logger.info(
                 "Entered OCS2 mode, resetting markers (pose_frames L=%s R=%s, scene=%s)",
@@ -397,6 +476,7 @@ class EndEffectorMarkerManager:
             self._pending_right_pose = None
             self._pending_body_pose = None
             self._pending_head_pose = None
+            self._pending_base_pose = None
             self._reset_marker_positions()
             # Ignore drag/send for a short window so enter-reset cannot publish.
             self._suppress_marker_send_until = time.time() + 0.4
@@ -409,11 +489,18 @@ class EndEffectorMarkerManager:
                 self._pending_head_pose = None
                 self._reset_body_or_head_marker_position("head")
                 self._suppress_marker_send_until = time.time() + 0.3
+            if entering_base:
+                self._pending_base_pose = None
+                self._reset_base_marker_position()
+                self._suppress_marker_send_until = time.time() + 0.3
 
         self._last_fsm_mode = is_ocs2
         self._last_body_tracking = show_body
         self._last_head_tracking = show_head
-        self._update_marker_visibility(is_ocs2, show_body=show_body, show_head=show_head)
+        self._last_base_tracking = show_base
+        self._update_marker_visibility(
+            is_ocs2, show_body=show_body, show_head=show_head, show_base=show_base
+        )
         self._update_gui_visibility(is_ocs2)
 
         # Always refresh read-only current-target axes (even outside OCS2) so
@@ -475,23 +562,34 @@ class EndEffectorMarkerManager:
                 self._last_head_marker_pose,
                 allow_send=not suppress_send,
             )
+        if show_base and self._base_marker is not None:
+            self._process_marker_update(
+                "base",
+                self._base_marker,
+                target_pose_updated,
+                self._last_base_marker_pose,
+                allow_send=not suppress_send,
+            )
 
     def set_show_current_target_axes(self, visible: bool) -> None:
         """Toggle RViz-style dual-arm ``*_current_target`` axes visibility."""
         self._show_current_target_axes = bool(visible)
         self.config.show_current_target_axes = self._show_current_target_axes
         if not self._show_current_target_axes:
-            for axes in (self._left_current_target_axes, self._right_current_target_axes):
+            for axes in (
+                self._left_current_target_axes,
+                self._right_current_target_axes,
+                getattr(self, "_base_current_target_axes", None),
+            ):
                 if axes is not None:
                     axes.visible = False
         else:
             self._update_current_target_axes(force=True)
 
     def _ensure_current_target_axes(self, arm: str) -> Optional[viser.FrameHandle]:
-        """Create (if needed) the read-only axes frame for one arm's current target."""
-        existing = (
-            self._left_current_target_axes if arm == "left" else self._right_current_target_axes
-        )
+        """Create (if needed) the read-only axes frame for one channel's current target."""
+        attr = f"_{arm}_current_target_axes"
+        existing = getattr(self, attr, None)
         if existing is not None:
             return existing
         if self.server is None:
@@ -501,6 +599,8 @@ class EndEffectorMarkerManager:
         try:
             # Axes scale roughly matches RViz Pose Axes Length ~0.1–0.3.
             axes_scale = max(0.08, float(self.config.marker_scale) * 1.2)
+            if arm == "base":
+                axes_scale = max(axes_scale, 0.25)
             axes = self.server.scene.add_frame(
                 path,
                 show_axes=True,
@@ -508,10 +608,7 @@ class EndEffectorMarkerManager:
                 axes_radius=max(0.003, axes_scale * 0.04),
             )
             axes.visible = False
-            if arm == "left":
-                self._left_current_target_axes = axes
-            else:
-                self._right_current_target_axes = axes
+            setattr(self, attr, axes)
             return axes
         except Exception as e:
             logger.warning("Failed to create %s current-target axes: %s", arm, e)
@@ -600,6 +697,55 @@ class EndEffectorMarkerManager:
                 self._last_left_current_target_display = copied
             else:
                 self._last_right_current_target_display = copied
+
+        self._update_base_current_target_axes(force=force)
+
+    def _update_base_current_target_axes(self, *, force: bool = False) -> None:
+        base_axes = getattr(self, "_base_current_target_axes", None)
+        if not self._show_current_target_axes or not self._should_show_base_marker():
+            if base_axes is not None:
+                base_axes.visible = False
+            return
+        iface = self.ros2_interface
+        target_pose = getattr(iface, "base_current_target_pose", None)
+        if target_pose is None:
+            if base_axes is not None:
+                base_axes.visible = False
+            self._last_base_current_target_display = None
+            return
+        frame_id = (
+            getattr(iface, "base_current_target_pose_frame_id", None)
+            or getattr(self, "_base_frame_id", None)
+            or self._default_pose_frame()
+        )
+        last_display = getattr(self, "_last_base_current_target_display", None)
+        unchanged = (
+            not force
+            and last_display is not None
+            and last_display.position.x == target_pose.position.x
+            and last_display.position.y == target_pose.position.y
+            and last_display.position.z == target_pose.position.z
+            and last_display.orientation.x == target_pose.orientation.x
+            and last_display.orientation.y == target_pose.orientation.y
+            and last_display.orientation.z == target_pose.orientation.z
+            and last_display.orientation.w == target_pose.orientation.w
+        )
+        if unchanged and base_axes is not None and base_axes.visible:
+            return
+        position, wxyz = _project_pose_to_planar(*self._extract_pose_data(target_pose))
+        converted = self._pose_frame_to_scene(
+            frame_id, position, wxyz, attached_to_urdf_link=False
+        )
+        if converted is None:
+            if base_axes is not None:
+                base_axes.visible = False
+            return
+        axes = self._ensure_current_target_axes("base")
+        if axes is None:
+            return
+        axes.position, axes.wxyz = converted
+        axes.visible = True
+        self._last_base_current_target_display = self._copy_pose(target_pose)
     
     def _store_last_marker_pose(self, kind: str, pose: Tuple) -> None:
         if kind == "left":
@@ -610,6 +756,8 @@ class EndEffectorMarkerManager:
             self._last_body_marker_pose = pose
         elif kind == "head":
             self._last_head_marker_pose = pose
+        elif kind == "base":
+            self._last_base_marker_pose = pose
 
     def _store_pending_marker_pose(self, kind: str, pose: Tuple) -> None:
         if kind == "left":
@@ -620,6 +768,8 @@ class EndEffectorMarkerManager:
             self._pending_body_pose = pose
         elif kind == "head":
             self._pending_head_pose = pose
+        elif kind == "base":
+            self._pending_base_pose = pose
 
     def _process_marker_update(
         self,
@@ -728,12 +878,14 @@ class EndEffectorMarkerManager:
         pending_right = self._pending_right_pose
         pending_body = self._pending_body_pose
         pending_head = self._pending_head_pose
+        pending_base = getattr(self, "_pending_base_pose", None)
         
         # Clear immediately to prevent update() from modifying them
         self._pending_left_pose = None
         self._pending_right_pose = None
         self._pending_body_pose = None
         self._pending_head_pose = None
+        self._pending_base_pose = None
         
         has_left = pending_left is not None
         has_right = pending_right is not None
@@ -765,8 +917,10 @@ class EndEffectorMarkerManager:
                 self._send_pose_command("body", pending_body)
             if pending_head is not None and self._should_show_head_marker():
                 self._send_pose_command("head", pending_head)
+            if pending_base is not None and self._should_show_base_marker():
+                self._send_pose_command("base", pending_base)
 
-            if not (has_left or has_right or pending_body or pending_head):
+            if not (has_left or has_right or pending_body or pending_head or pending_base):
                 logger.debug("No pending poses to send")
         finally:
             # Always clear the sending flag, even if an exception occurred
@@ -779,6 +933,10 @@ class EndEffectorMarkerManager:
             urdf: New URDF model
         """
         self.urdf = urdf
+
+    def set_render_stamp_ns(self, stamp_ns: Optional[int]) -> None:
+        """Align marker display TF lookups with the robot scene render timestamp."""
+        self._render_stamp_ns = stamp_ns
     
     # Private methods
 
@@ -789,7 +947,11 @@ class EndEffectorMarkerManager:
         return self._urdf_root_link
 
     def _lookup_tf_pose(
-        self, target_frame: str, source_frame: str
+        self,
+        target_frame: str,
+        source_frame: str,
+        *,
+        use_render_stamp: bool = False,
     ) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float, float]]]:
         if not target_frame or not source_frame or target_frame == source_frame:
             return ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))
@@ -801,7 +963,17 @@ class EndEffectorMarkerManager:
         try:
             from rclpy.time import Time
 
-            transform = tf_buffer.lookup_transform(target_frame, source_frame, Time())
+            stamp_ns = getattr(self, "_render_stamp_ns", None) if use_render_stamp else None
+            transform = None
+            if stamp_ns is not None and stamp_ns > 0:
+                try:
+                    transform = tf_buffer.lookup_transform(
+                        target_frame, source_frame, Time(nanoseconds=int(stamp_ns))
+                    )
+                except Exception:
+                    transform = None
+            if transform is None:
+                transform = tf_buffer.lookup_transform(target_frame, source_frame, Time())
             t = transform.transform.translation
             r = transform.transform.rotation
             return (
@@ -834,7 +1006,7 @@ class EndEffectorMarkerManager:
         scene_frame = self._get_scene_frame()
         if not scene_frame or not pose_frame or scene_frame == pose_frame:
             return position, wxyz
-        parent = self._lookup_tf_pose(scene_frame, pose_frame)
+        parent = self._lookup_tf_pose(scene_frame, pose_frame, use_render_stamp=True)
         if parent is None:
             self._warn_tf_limited(
                 "Skip marker pose: no TF %s <- %s (raw pose would be height-wrong)",
@@ -1226,6 +1398,152 @@ class EndEffectorMarkerManager:
                 self._right_ee_marker = None
                 self._last_right_ee_pose = None
 
+    def _base_marker_link_name(self) -> str:
+        cfg = getattr(self.ros2_interface, "config", None) if self.ros2_interface else None
+        name = getattr(cfg, "base_marker_link_name", None) if cfg is not None else None
+        return (name or "base_footprint").strip() or "base_footprint"
+
+    def _base_marker_is_holonomic(self) -> bool:
+        cap = getattr(self.ros2_interface, "wbc_capability", None) if self.ros2_interface else None
+        if cap is None:
+            return True
+        return bool(getattr(cap, "has_holonomic_base", True))
+
+    def _get_base_source_pose(self, *, allow_tf_seed: bool = True):
+        iface = self.ros2_interface
+        if iface is None:
+            return None, None
+        self._refresh_base_frame_id()
+        frame_id = (
+            getattr(iface, "base_current_target_pose_frame_id", None)
+            or self._base_frame_id
+            or self._marker_base_frame
+            or self._default_pose_frame()
+        )
+        pose = getattr(iface, "base_current_target_pose", None)
+        if pose is not None or not allow_tf_seed:
+            return pose, frame_id
+        link = self._base_marker_link_name()
+        tf_pose = self._lookup_tf_pose(frame_id, link)
+        if tf_pose is None:
+            return None, frame_id
+        from geometry_msgs.msg import Pose
+
+        pose_msg = Pose()
+        pose_msg.position.x, pose_msg.position.y, _ = tf_pose[0]
+        _, pose_msg.orientation.w = 0.0, 1.0
+        _, planar_wxyz = _project_pose_to_planar(tf_pose[0], tf_pose[1])
+        (
+            pose_msg.orientation.w,
+            pose_msg.orientation.x,
+            pose_msg.orientation.y,
+            pose_msg.orientation.z,
+        ) = planar_wxyz
+        return pose_msg, frame_id
+
+    def _init_base_marker(self) -> None:
+        if self.server is None:
+            return
+        self._refresh_base_frame_id()
+        pose, frame_id = self._get_base_source_pose()
+        self._base_frame_id = frame_id
+        if pose is None:
+            position = (0.0, 0.0, 0.0)
+            wxyz = (1.0, 0.0, 0.0, 0.0)
+        else:
+            pos_raw, wxyz_raw = _project_pose_to_planar(*self._extract_pose_data(pose))
+            converted = self._pose_frame_to_scene(
+                frame_id, pos_raw, wxyz_raw, attached_to_urdf_link=False
+            )
+            if converted is None:
+                position = (0.0, 0.0, 0.0)
+                wxyz = (1.0, 0.0, 0.0, 0.0)
+            else:
+                position, wxyz = converted
+
+        prefix = f"{self.marker_path_prefix}/" if self.marker_path_prefix else ""
+        marker_name = f"{prefix}base_target"
+        holonomic = self._base_marker_is_holonomic()
+        scale = max(float(self.config.marker_scale) * 3.75, 0.675)
+        try:
+            marker = self.server.scene.add_transform_controls(
+                marker_name,
+                scale=scale,
+                translation_limits=(
+                    (-1000.0, 1000.0),
+                    (-1000.0, 1000.0) if holonomic else (0.0, 0.0),
+                    (0.0, 0.0),
+                ),
+                rotation_limits=((0.0, 0.0), (0.0, 0.0), (-1000.0, 1000.0)),
+                position=position,
+                wxyz=wxyz,
+            )
+            marker.visible = False
+            self._base_marker = marker
+            self._base_marker_holonomic = holonomic
+            self._last_base_marker_pose = (position, wxyz)
+            logger.debug("Created base marker at %s (frame=%s, holonomic=%s)", position, frame_id, holonomic)
+        except Exception as e:
+            logger.error("Failed to create base marker: %s", e, exc_info=True)
+            self._base_marker = None
+            self._last_base_marker_pose = None
+            self._base_marker_holonomic = None
+
+    def _reset_base_marker_position(self) -> None:
+        marker = self._base_marker
+        if marker is None:
+            return
+        pose, frame_id = self._get_base_source_pose()
+        if pose is None:
+            logger.debug("No source pose to reset base marker")
+            return
+        self._base_frame_id = frame_id
+        position, wxyz = _project_pose_to_planar(*self._extract_pose_data(pose))
+        converted = self._pose_frame_to_scene(
+            frame_id, position, wxyz, attached_to_urdf_link=False
+        )
+        if converted is None:
+            return
+        position, wxyz = converted
+        marker.position = position
+        marker.wxyz = wxyz
+        self._store_last_marker_pose("base", (position, wxyz))
+
+    def _update_base_marker_from_target(self) -> bool:
+        marker = self._base_marker
+        if marker is None:
+            return False
+        pose, frame_id = self._get_base_source_pose(allow_tf_seed=False)
+        last_target = self._last_base_target_pose
+        if pose is None:
+            self._last_base_target_pose = None
+            return False
+        target_changed = (
+            last_target is None
+            or last_target.position.x != pose.position.x
+            or last_target.position.y != pose.position.y
+            or last_target.position.z != pose.position.z
+            or last_target.orientation.x != pose.orientation.x
+            or last_target.orientation.y != pose.orientation.y
+            or last_target.orientation.z != pose.orientation.z
+            or last_target.orientation.w != pose.orientation.w
+        )
+        if not target_changed:
+            return False
+        self._base_frame_id = frame_id
+        position, wxyz = _project_pose_to_planar(*self._extract_pose_data(pose))
+        converted = self._pose_frame_to_scene(
+            frame_id, position, wxyz, attached_to_urdf_link=False
+        )
+        if converted is None:
+            return False
+        position, wxyz = converted
+        marker.position = position
+        marker.wxyz = wxyz
+        self._last_base_target_pose = self._copy_pose(pose)
+        self._last_base_marker_pose = (position, wxyz)
+        return True
+
     def _head_marker_link_name(self) -> str:
         cfg = getattr(self.ros2_interface, "config", None) if self.ros2_interface else None
         name = getattr(cfg, "head_marker_link_name", None) if cfg is not None else None
@@ -1307,10 +1625,11 @@ class EndEffectorMarkerManager:
 
         prefix = f"{self.marker_path_prefix}/" if self.marker_path_prefix else ""
         marker_name = f"{prefix}{kind}_target"
+        scale = float(self.config.marker_scale) * (2.0 if kind == "head" else 1.0)
         try:
             marker = self.server.scene.add_transform_controls(
                 marker_name,
-                scale=self.config.marker_scale,
+                scale=scale,
                 position=position,
                 wxyz=wxyz,
             )
@@ -1407,11 +1726,13 @@ class EndEffectorMarkerManager:
     
     def _is_ocs2_mode(self) -> bool:
         """Check if robot is in OCS2 mode (FSM state == OCS2)."""
-        if self.ros2_interface is None or not self.ros2_interface.is_connected:
+        if self.ros2_interface is None or not getattr(self.ros2_interface, "is_connected", False):
             return False
-        
-        fsm_state = self.ros2_interface.get_fsm_state()
-        return fsm_state == 3
+
+        get_fsm = getattr(self.ros2_interface, "get_fsm_state", None)
+        if not callable(get_fsm):
+            return False
+        return get_fsm() == 3
 
     def _body_marker_supported(self) -> bool:
         if self.ros2_interface is None:
@@ -1425,7 +1746,7 @@ class EndEffectorMarkerManager:
         if self.ros2_interface is None:
             return False
         cap = getattr(self.ros2_interface, "wbc_capability", None)
-        if cap is not None and not cap.head_tracking_ee_enabled:
+        if cap is not None and not getattr(cap, "head_tracking_ee_enabled", True):
             return False
         return bool(
             getattr(self.ros2_interface, "is_wbc", False)
@@ -1452,6 +1773,29 @@ class EndEffectorMarkerManager:
         if state is None:
             return False
         return state.head_state == WbcCurrentState.HEAD_TRACKING
+
+    def _base_marker_supported(self) -> bool:
+        if self.ros2_interface is None:
+            return False
+        cap = getattr(self.ros2_interface, "wbc_capability", None)
+        if cap is not None and not (
+            bool(getattr(cap, "has_mobile_base", False))
+            and bool(getattr(cap, "base_tracking_enabled", False))
+        ):
+            return False
+        return bool(
+            getattr(self.ros2_interface, "is_wbc", False)
+            or getattr(self.ros2_interface, "base_target_pub", None) is not None
+        )
+
+    def _should_show_base_marker(self) -> bool:
+        """Match ATM: OCS2 + BASE_TRACKING."""
+        if not self._is_ocs2_mode() or not self._base_marker_supported():
+            return False
+        state = getattr(self.ros2_interface, "wbc_state", None)
+        if state is None:
+            return False
+        return getattr(state, "base_state", None) == WbcCurrentState.BASE_TRACKING
     
     def _arm_marker_enabled(self, arm: str) -> bool:
         """Whether this arm can be driven by its interactive marker right now.
@@ -1473,6 +1817,7 @@ class EndEffectorMarkerManager:
         *,
         show_body: Optional[bool] = None,
         show_head: Optional[bool] = None,
+        show_base: Optional[bool] = None,
     ):
         """Update marker visibility based on FSM / WBC tracking state."""
         left_visible = is_ocs2 and self._arm_marker_enabled("left")
@@ -1486,10 +1831,15 @@ class EndEffectorMarkerManager:
             show_body = self._should_show_body_marker()
         if show_head is None:
             show_head = self._should_show_head_marker()
+        if show_base is None:
+            show_base = self._should_show_base_marker()
         if self._body_marker is not None:
             self._body_marker.visible = bool(show_body)
         if self._head_marker is not None:
             self._head_marker.visible = bool(show_head)
+        base_marker = getattr(self, "_base_marker", None)
+        if base_marker is not None:
+            base_marker.visible = bool(show_base)
 
     def _log_arm_marker_visibility(self, left_visible: bool, right_visible: bool) -> None:
         """Log arm marker show/hide transitions once (avoids per-tick spam)."""
@@ -1592,12 +1942,15 @@ class EndEffectorMarkerManager:
         right_updated = self._update_single_marker_from_target_pose("right")
         body_updated = False
         head_updated = False
+        base_updated = False
         if self._should_show_body_marker():
             body_updated = self._update_body_or_head_marker_from_target("body")
         if self._should_show_head_marker():
             head_updated = self._update_body_or_head_marker_from_target("head")
+        if self._should_show_base_marker():
+            base_updated = self._update_base_marker_from_target()
         
-        return left_updated or right_updated or body_updated or head_updated
+        return left_updated or right_updated or body_updated or head_updated or base_updated
     
     def _reset_single_marker_position(self, arm: str):
         """Reset a single marker position to current end-effector pose.
@@ -1661,6 +2014,8 @@ class EndEffectorMarkerManager:
             self._reset_body_or_head_marker_position("body")
         if self._should_show_head_marker():
             self._reset_body_or_head_marker_position("head")
+        if self._should_show_base_marker():
+            self._reset_base_marker_position()
     
     def _scene_tuple_to_command_tuple(self, arm: str, pose_tuple: Tuple) -> Tuple:
         """Convert a scene-frame marker pose tuple into the command frame."""
@@ -1670,6 +2025,9 @@ class EndEffectorMarkerManager:
             attached = False
         elif arm == "head":
             frame_id = self._head_frame_id
+            attached = False
+        elif arm == "base":
+            frame_id = self._base_frame_id
             attached = False
         else:
             frame_id = self._left_frame_id if arm == "left" else self._right_frame_id
@@ -1685,7 +2043,7 @@ class EndEffectorMarkerManager:
         """Send pose command for the specified marker.
         
         Args:
-            arm: "left", "right", "body", or "head"
+            arm: "left", "right", "body", "head", or "base"
             pose_tuple: (position, wxyz) tuple in scene / marker coordinates
             use_stamped: If True, publish PoseStamped to ``*/stamped``;
                 if False, publish Pose to ``/left_target`` / ``/body_target`` / etc.
@@ -1700,7 +2058,21 @@ class EndEffectorMarkerManager:
                     "Not sending %s pose: scene→pose_frame TF unavailable", arm
                 )
                 return
+            if arm == "base":
+                cmd_tuple = _project_pose_to_planar(*cmd_tuple)
             pose = self._create_pose_from_tuple(cmd_tuple)
+
+            if arm == "base":
+                frame_id = (
+                    self._base_frame_id
+                    or self._marker_base_frame
+                    or self._default_pose_frame()
+                )
+                if use_stamped:
+                    self.ros2_interface.send_base_target_stamped(frame_id, pose)
+                else:
+                    self.ros2_interface.send_base_target(pose)
+                return
 
             if arm in ("body", "head"):
                 frame_id = (

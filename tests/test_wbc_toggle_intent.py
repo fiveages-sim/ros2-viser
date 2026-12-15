@@ -24,7 +24,7 @@ from ros2_viser.panels import fsm_panel as fsm_panel_module  # noqa: E402
 from ros2_viser.panels.fsm_panel import FSMPanel  # noqa: E402
 
 
-def _event(value: bool) -> SimpleNamespace:
+def _event(value) -> SimpleNamespace:
     return SimpleNamespace(target=SimpleNamespace(value=value))
 
 
@@ -46,6 +46,7 @@ def _state(**overrides) -> SimpleNamespace:
 def _capability(**overrides) -> SimpleNamespace:
     capability = SimpleNamespace(
         has_mobile_base=True,
+        base_tracking_enabled=True,
         has_bimanual_coupling=True,
         has_home_joint_reference=True,
         has_body_relative_constraint=True,
@@ -64,18 +65,28 @@ def _make_panel(state=None, capability=None):
     panel._cleaned_up = False
     panel._wbc_ui_syncing = False
     panel._wbc_status_text = None
-    panel._wbc_base_checkbox = SimpleNamespace(value=False, disabled=False)
+    panel._wbc_base_dropdown = SimpleNamespace(value="锁定", options=["锁定", "随动", "追踪"], disabled=False)
     panel._wbc_left_arm_checkbox = SimpleNamespace(value=True, disabled=False)
     panel._wbc_right_arm_checkbox = SimpleNamespace(value=True, disabled=False)
     panel._wbc_bimanual_checkbox = SimpleNamespace(value=False, disabled=False)
     panel._wbc_home_pose_checkbox = SimpleNamespace(value=False, disabled=False)
     panel._wbc_body_dropdown = None
     panel._wbc_head_dropdown = None
+    panel._wbc_base_label_to_cmd = {
+        "锁定": "BASE_LOCK",
+        "随动": "BASE_UNLOCK",
+        "追踪": "BASE_TRACK",
+    }
     panel._wbc_body_label_to_cmd = {}
     panel._wbc_head_label_to_cmd = {}
     panel._wbc_last_visible = None
     panel._wbc_state_missing_since = None
     panel._wbc_state_warn_ts = 0.0
+    panel.translator = lambda k: {
+        "wbc_base_locked": "锁定",
+        "wbc_base_unlocked": "随动",
+        "wbc_base_tracking": "追踪",
+    }.get(k, k)
 
     commands: list[str] = []
     refreshes: list[int] = []
@@ -93,18 +104,18 @@ def _make_panel(state=None, capability=None):
 # --------------------------------------------------------------------------- base
 
 
-def test_base_click_unlocks_when_locked():
+def test_base_dropdown_switches_all_three_modes():
     panel, commands, _ = _make_panel(state=_state(base_state=WbcCurrentState.BASE_LOCKED))
-    panel._on_wbc_base_toggled(_event(True))
+    panel._on_wbc_base_mode_changed(_event("随动"))
     assert commands == ["BASE_UNLOCK"]
 
+    panel.ros2_interface.wbc_state = _state(base_state=WbcCurrentState.BASE_UNLOCKED)
+    panel._on_wbc_base_mode_changed(_event("追踪"))
+    assert commands == ["BASE_UNLOCK", "BASE_TRACK"]
 
-def test_base_click_locks_when_unlocked():
-    panel, commands, _ = _make_panel(
-        state=_state(base_state=WbcCurrentState.BASE_UNLOCKED)
-    )
-    panel._on_wbc_base_toggled(_event(False))
-    assert commands == ["BASE_LOCK"]
+    panel.ros2_interface.wbc_state = _state(base_state=WbcCurrentState.BASE_TRACKING)
+    panel._on_wbc_base_mode_changed(_event("锁定"))
+    assert commands == ["BASE_UNLOCK", "BASE_TRACK", "BASE_LOCK"]
 
 
 def test_base_echo_of_refresh_sends_nothing():
@@ -112,23 +123,40 @@ def test_base_echo_of_refresh_sends_nothing():
     panel, commands, _ = _make_panel(
         state=_state(base_state=WbcCurrentState.BASE_UNLOCKED)
     )
-    panel._on_wbc_base_toggled(_event(True))
+    panel._on_wbc_base_mode_changed(_event("随动"))
     assert commands == []
 
 
-def test_base_ignored_without_mobile_base():
+def test_base_ignored_without_mobile_base_and_filtered_by_capability():
     panel, commands, refreshes = _make_panel(
         state=_state(base_state=WbcCurrentState.BASE_LOCKED),
-        capability=_capability(has_mobile_base=False),
+        capability=_capability(has_mobile_base=False, base_tracking_enabled=False),
     )
-    panel._on_wbc_base_toggled(_event(True))
+    labels, mapping = panel._base_mode_options()
+    assert labels == ["锁定"]
+    assert mapping == {"锁定": "BASE_LOCK"}
+
+    panel._on_wbc_base_mode_changed(_event("随动"))
+    panel._on_wbc_base_mode_changed(_event("追踪"))
     assert commands == []
-    assert refreshes == [1]
+    assert refreshes == [1, 1]
+
+    # has_mobile_base=True but base_tracking_enabled=False: allows UNLOCK, blocks TRACK.
+    panel.ros2_interface.wbc_capability = _capability(
+        has_mobile_base=True, base_tracking_enabled=False
+    )
+    labels2, _ = panel._base_mode_options()
+    assert labels2 == ["锁定", "随动"]
+    panel._on_wbc_base_mode_changed(_event("追踪"))
+    assert commands == []
+    assert refreshes == [1, 1, 1]
+    panel._on_wbc_base_mode_changed(_event("随动"))
+    assert commands == ["BASE_UNLOCK"]
 
 
 def test_base_ignored_before_first_state():
     panel, commands, _ = _make_panel(state=None)
-    panel._on_wbc_base_toggled(_event(True))
+    panel._on_wbc_base_mode_changed(_event("随动"))
     assert commands == []
 
 
