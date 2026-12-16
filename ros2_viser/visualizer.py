@@ -1,5 +1,6 @@
 """ROS2 Viser Visualizer - Visualize ROS2 robots using Viser."""
 
+import contextlib
 import hashlib
 import logging
 import os
@@ -8,7 +9,7 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from io import StringIO
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 import numpy as np
 import viser
@@ -21,6 +22,7 @@ from ros2_robot_interface.utils.rclpy_context import shutdown_rclpy_if_owned
 from ros2_robot_interface.utils.topic_namespace import topic_prefix_from_robot_description
 from .config import ROS2ViserConfig
 from .hud import SessionHud
+from .render_sync import FastUrdfUpdater, RenderClockSync, joint_cfgs_close, poses_close
 from .scene_utils import safe_remove
 from .end_effector_marker import EndEffectorMarkerManager
 from .i18n import get_translator, set_global_language
@@ -72,6 +74,28 @@ def graph_mode_signature(
         is_wbc and present(_WBC_MODE_TOPIC + "/body"),
         is_wbc and present(_WBC_MODE_TOPIC + "/head"),
     )
+
+
+def graph_has_right_arm_cartesian(
+    topics: Optional[list[str]],
+    topic_prefix: str = "",
+    *,
+    allow_global_fallback: bool = False,
+    has_publisher: Optional[Callable[[str], bool]] = None,
+) -> bool:
+    """True when right-arm Cartesian pose/target topics exist for this robot."""
+    available = set(topics or [])
+    prefix = (topic_prefix or "").rstrip("/")
+
+    def present(name: str) -> bool:
+        scoped = f"{prefix}{name}" if prefix else name
+        if scoped in available and (has_publisher is None or has_publisher(scoped)):
+            return True
+        if allow_global_fallback and name in available:
+            return has_publisher is None or has_publisher(name)
+        return False
+
+    return present("/right_current_pose") or present("/right_target")
 
 
 def pick_auto_load_topic(
@@ -135,11 +159,19 @@ class RobotSession:
     is_wbc: bool = False
     wbc_body_topic: bool = False
     wbc_head_topic: bool = False
+    has_right_arm: bool = False
     mode_reload_scheduled: bool = False
     hud: Optional[SessionHud] = None
     last_data_ts: float = 0.0
     # Hidden because it stopped publishing data (publisher may still exist).
     stale_hidden: bool = False
+    render_sync: RenderClockSync = field(default_factory=RenderClockSync)
+    last_base_pose: Optional[tuple] = None
+    last_joint_cfg: Optional[Dict[str, float]] = None
+    last_render_stamp_ns: Optional[int] = None
+    clock_mismatch_warned: bool = False
+    fast_urdf_updater: Optional[FastUrdfUpdater] = None
+    _fast_urdf_checked_vis: Optional[object] = None
 
 
 @dataclass
@@ -171,6 +203,7 @@ class ClientView:
     hud_last_update: float = 0.0
     hud_last_markdown: str = ""
     hud_last_visible: bool = False
+    panel_last_update: float = 0.0
     switching: bool = False
     controls_bound: bool = False
     # Ignore a browser echo of the picker's first entry until this monotonic time.
@@ -297,6 +330,7 @@ class ROS2ViserVisualizer:
         self._auto_discover_snapshot: Optional[GraphSnapshot] = None
         self._auto_load_suppressed: bool = False
         self._pending_mode_reloads: set[str] = set()
+        self._attempted_mode_upgrades: dict[str, set[str]] = {}
         self._last_auto_discover_topics: frozenset[str] = frozenset()
         self._selected_robot_topic: Optional[str] = None
         self._robot_dropdown: Optional[viser.GuiDropdownHandle] = None
@@ -461,20 +495,25 @@ class ROS2ViserVisualizer:
             # Arm before touching the GUI: viser dispatches browser picker
             # updates on a worker thread, so the echo can race the options/value
             # write and arrive before the guard set at the end of the setter.
-            now = time.monotonic()
-            view.empty_echo_guard_until = max(
-                getattr(view, "empty_echo_guard_until", 0.0),
-                now + _ROBOT_DROPDOWN_SNAP_GUARD_S,
-            )
-            self._cleanup_client_control_ui(view)
-            view.selected_robot_topic = None
-            view.controls_bound = False
-            view.has_queued_robot = False
-            view.queued_robot_topic = None
+            prev_switching = bool(getattr(view, "switching", False))
+            view.switching = True
             try:
-                self._set_client_robot_dropdown(view, None)
-            except Exception as e:
-                logger.debug(f"Client {view.client_id} picker reset failed: {e}")
+                now = time.monotonic()
+                view.empty_echo_guard_until = max(
+                    getattr(view, "empty_echo_guard_until", 0.0),
+                    now + _ROBOT_DROPDOWN_SNAP_GUARD_S,
+                )
+                self._cleanup_client_control_ui(view)
+                view.selected_robot_topic = None
+                view.controls_bound = False
+                view.has_queued_robot = False
+                view.queued_robot_topic = None
+                try:
+                    self._set_client_robot_dropdown(view, None)
+                except Exception as e:
+                    logger.debug(f"Client {view.client_id} picker reset failed: {e}")
+            finally:
+                view.switching = prev_switching
         if self._selected_robot_topic == topic:
             self._selected_robot_topic = None
         if self._active_session_key == topic:
@@ -956,6 +995,9 @@ class ROS2ViserVisualizer:
             try:
                 session.robot_base_frame.position = (0.0, 0.0, 0.0)
                 session.robot_base_frame.wxyz = (1.0, 0.0, 0.0, 0.0)
+                session.last_base_pose = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))
+                if hasattr(session, "render_sync"):
+                    session.render_sync.reset()
             except Exception as e:
                 logger.debug(f"Failed to reset robot base pose: {e}")
         if self._robot_base_frame is not None and not self._robot_sessions:
@@ -965,11 +1007,51 @@ class ROS2ViserVisualizer:
             except Exception as e:
                 logger.debug(f"Failed to reset robot base pose: {e}")
 
+    @staticmethod
+    def _atomic_context(handle: object):
+        atomic_fn = getattr(handle, "atomic", None)
+        if callable(atomic_fn):
+            return atomic_fn()
+        return contextlib.nullcontext()
+
+    @staticmethod
+    def _flush_handle(handle: object) -> None:
+        flush_fn = getattr(handle, "flush", None)
+        if callable(flush_fn):
+            try:
+                flush_fn()
+            except Exception as e:
+                logger.debug("Viser flush failed: %s", e)
+
+    @staticmethod
+    def _get_fast_urdf_updater(session: RobotSession) -> Optional[FastUrdfUpdater]:
+        urdf_vis = getattr(session, "urdf_vis", None)
+        if urdf_vis is None:
+            return None
+        if getattr(session, "_fast_urdf_checked_vis", None) is not urdf_vis:
+            session.fast_urdf_updater = FastUrdfUpdater.from_viser_urdf(urdf_vis)
+            session._fast_urdf_checked_vis = urdf_vis
+        return getattr(session, "fast_urdf_updater", None)
+
+    @staticmethod
+    def _transform_stamp_ns(transform: object) -> int:
+        header = getattr(transform, "header", None)
+        stamp = getattr(header, "stamp", None)
+        if stamp is None:
+            return 0
+        sec = int(getattr(stamp, "sec", 0))
+        nsec = int(getattr(stamp, "nanosec", 0))
+        if sec <= 0 and nsec <= 0:
+            return 0
+        return sec * 1_000_000_000 + nsec
+
     def _lookup_transform_quiet(
         self,
         target_frame: str,
         source_frame: str,
         interface: Optional[ROS2RobotInterface] = None,
+        *,
+        stamp_ns: Optional[int] = None,
     ):
         """TF lookup without spamming warnings on missing transforms."""
         iface = interface if interface is not None else self.ros2_interface
@@ -981,6 +1063,13 @@ class ROS2ViserVisualizer:
         try:
             from rclpy.time import Time
 
+            if stamp_ns is not None and stamp_ns > 0:
+                try:
+                    return tf_buffer.lookup_transform(
+                        target_frame, source_frame, Time(nanoseconds=int(stamp_ns))
+                    )
+                except Exception:
+                    pass
             return tf_buffer.lookup_transform(target_frame, source_frame, Time())
         except Exception:
             return None
@@ -1048,6 +1137,9 @@ class ROS2ViserVisualizer:
 
     def _refresh_robot_dropdown(self, *, select_topic: Optional[str] = None) -> None:
         """Refresh discovered robots and update the dropdown options."""
+        attempted = getattr(self, "_attempted_mode_upgrades", None)
+        if attempted is not None:
+            attempted.clear()
         self._discovered_robot_topics = self._scan_robot_description_topics()
         self._prune_root_robot_sessions()
         if select_topic is not None:
@@ -1520,6 +1612,11 @@ class ROS2ViserVisualizer:
                 mimic_joint_info=mimic_joint_info,
                 joint_name_to_urdf_index=joint_name_to_urdf_index,
                 visible=True,
+                render_sync=RenderClockSync(
+                    render_delay_sec=float(
+                        getattr(self.config, "render_delay_sec", 0.03) or 0.0
+                    )
+                ),
             )
             session.is_wbc = bool(getattr(interface, "is_wbc", False))
             session.wbc_body_topic = bool(
@@ -1528,6 +1625,7 @@ class ROS2ViserVisualizer:
             session.wbc_head_topic = bool(
                 getattr(interface, "_wbc_has_head_joint_topic", False)
             )
+            session.has_right_arm = getattr(interface, "right_arm_handler", None) is not None
             try:
                 session.hud = SessionHud(
                     interface,
@@ -1610,94 +1708,100 @@ class ROS2ViserVisualizer:
         Returns True when panels were bound; False when the session is gone or
         its interface is unusable (caller must not mark the view as bound).
         """
-        self._cleanup_client_control_ui(view)
-        topic = view.selected_robot_topic
-        if not topic or topic not in self._robot_sessions:
-            return False
-        session = self._robot_sessions[topic]
-        if not self._ensure_session_connected(session, reason="panel bind"):
-            logger.warning(
-                "Skipping panel bind for %s: ROS interface is not connected",
-                topic,
-            )
-            return False
-        client = view.client
-        # Temporarily expose session via convenience attrs for helpers that read self.*
-        self._bind_session(session)
-
-        if self.config.enable_fsm_panel:
-            view.fsm_panel = FSMPanel(
-                client,
-                session.interface,
-                self.config.fsm_command_topic,
-                self.config,
-            )
-            view.fsm_panel.initialize()
-
-        if self.config.enable_gripper_panel:
-            view.gripper_panel = GripperPanel(client, session.interface)
-            view.gripper_panel.initialize()
-
-        if self.config.enable_joint_panel:
-            view.joint_panel = JointPanel(client, session.interface, urdf=session.urdf)
-            view.joint_panel.initialize()
-
-        if self.config.enable_end_effector_marker:
-            view.marker_manager = EndEffectorMarkerManager(
-                client,
-                session.interface,
-                self.config,
-                self.translator,
-                session.urdf,
-                session.root_node_name,
-                attach_to_urdf_frames=False,
-                marker_path_prefix=f"/client_{view.client_id}/ee",
-            )
-            view.marker_manager.set_scene_context(
-                visualization_frame=(
-                    ""
-                    if self._selected_viz_frame == _VIZ_FRAME_FIXED
-                    else self._selected_viz_frame
-                ),
-                urdf_root_link=session.urdf_root_link,
-            )
-            view.marker_manager.set_show_current_target_axes(self._show_current_target)
-            if view.fsm_panel is not None:
-                marker_dropdown, marker_button = view.fsm_panel.get_marker_controls()
-                if marker_dropdown is not None and marker_button is not None:
-                    view.marker_manager.set_gui_controls(marker_dropdown, marker_button)
-                    view.fsm_panel.set_marker_callbacks(
-                        lambda _: view.marker_manager.on_publish_mode_changed(
-                            marker_dropdown.value
-                        ),
-                        lambda _: view.marker_manager.on_send_button_clicked(),
-                    )
-            view.marker_manager.initialize()
-
-        enable_controller = (
-            self.config.enable_controller_panel
-            if hasattr(self.config, "enable_controller_panel")
-            else True
-        )
-        if enable_controller:
-            view.controller_panel = ControllerPanel(client, session.interface)
-            view.controller_panel.initialize()
-
-        # Hardware panel still uses shared node discovery via the session interface.
+        prev_switching = bool(getattr(view, "switching", False))
+        view.switching = True
         try:
-            nodes = session.interface.list_nodes()
-            has_system = any("system" in n["name"].lower() for n in nodes)
-            has_m6 = any("m6_ccs_system" in n["name"].lower() for n in nodes)
-            if has_system:
-                view.hardware_panel = HardwarePanel(
-                    client, session.interface, has_m6_ccs_system=has_m6
+            self._cleanup_client_control_ui(view)
+            topic = view.selected_robot_topic
+            if not topic or topic not in self._robot_sessions:
+                return False
+            session = self._robot_sessions[topic]
+            if not self._ensure_session_connected(session, reason="panel bind"):
+                logger.warning(
+                    "Skipping panel bind for %s: ROS interface is not connected",
+                    topic,
                 )
-                view.hardware_panel.initialize()
-        except Exception as e:
-            logger.debug(f"Client hardware panel skipped: {e}")
+                return False
+            client = view.client
+            # Temporarily expose session via convenience attrs for helpers that read self.*
+            self._bind_session(session)
 
-        self._init_client_hud(view, session)
-        return True
+            if self.config.enable_fsm_panel:
+                view.fsm_panel = FSMPanel(
+                    client,
+                    session.interface,
+                    self.config.fsm_command_topic,
+                    self.config,
+                )
+                view.fsm_panel.initialize()
+
+            if self.config.enable_gripper_panel:
+                view.gripper_panel = GripperPanel(client, session.interface)
+                view.gripper_panel.initialize()
+
+            if self.config.enable_joint_panel:
+                view.joint_panel = JointPanel(client, session.interface, urdf=session.urdf)
+                view.joint_panel.initialize()
+
+            if self.config.enable_end_effector_marker:
+                marker_manager = EndEffectorMarkerManager(
+                    client,
+                    session.interface,
+                    self.config,
+                    self.translator,
+                    session.urdf,
+                    session.root_node_name,
+                    attach_to_urdf_frames=False,
+                    marker_path_prefix=f"/client_{view.client_id}/ee",
+                )
+                marker_manager.set_scene_context(
+                    visualization_frame=(
+                        ""
+                        if self._selected_viz_frame == _VIZ_FRAME_FIXED
+                        else self._selected_viz_frame
+                    ),
+                    urdf_root_link=session.urdf_root_link,
+                )
+                marker_manager.set_show_current_target_axes(self._show_current_target)
+                if view.fsm_panel is not None:
+                    marker_dropdown, marker_button = view.fsm_panel.get_marker_controls()
+                    if marker_dropdown is not None and marker_button is not None:
+                        marker_manager.set_gui_controls(marker_dropdown, marker_button)
+                        view.fsm_panel.set_marker_callbacks(
+                            lambda _: marker_manager.on_publish_mode_changed(
+                                marker_dropdown.value
+                            ),
+                            lambda _: marker_manager.on_send_button_clicked(),
+                        )
+                marker_manager.initialize()
+                view.marker_manager = marker_manager
+
+            enable_controller = (
+                self.config.enable_controller_panel
+                if hasattr(self.config, "enable_controller_panel")
+                else True
+            )
+            if enable_controller:
+                view.controller_panel = ControllerPanel(client, session.interface)
+                view.controller_panel.initialize()
+
+            # Hardware panel still uses shared node discovery via the session interface.
+            try:
+                nodes = session.interface.list_nodes()
+                has_system = any("system" in n["name"].lower() for n in nodes)
+                has_m6 = any("m6_ccs_system" in n["name"].lower() for n in nodes)
+                if has_system:
+                    view.hardware_panel = HardwarePanel(
+                        client, session.interface, has_m6_ccs_system=has_m6
+                    )
+                    view.hardware_panel.initialize()
+            except Exception as e:
+                logger.debug(f"Client hardware panel skipped: {e}")
+
+            self._init_client_hud(view, session)
+            return True
+        finally:
+            view.switching = prev_switching
 
     def _init_client_hud(self, view: ClientView, session: RobotSession) -> None:
         """Create this browser's HUD.
@@ -1975,6 +2079,7 @@ class ROS2ViserVisualizer:
                 for topic in pending_reloads:
                     if topic in self._robot_sessions:
                         self._destroy_session(topic)
+                self._invalidate_graph_snapshot()
                 next_topic = sorted(pending_reloads)[0]
                 logger.info(
                     "Applying queued WBC mode reload for %s", next_topic
@@ -2479,6 +2584,10 @@ class ROS2ViserVisualizer:
         session.robot_base_frame = robot_base_frame
         session.urdf_vis = urdf_vis
         session.urdf_root_link = urdf_root_link
+        session.last_base_pose = None
+        session.last_joint_cfg = None
+        session.fast_urdf_updater = None
+        session._fast_urdf_checked_vis = None
         if self._active_session_key == session.robot_description_topic:
             self._bind_session(session)
 
@@ -2724,6 +2833,9 @@ class ROS2ViserVisualizer:
 
     def _on_client_refresh_robots(self, view: ClientView) -> None:
         self._auto_load_suppressed = False
+        attempted = getattr(self, "_attempted_mode_upgrades", None)
+        if attempted is not None:
+            attempted.clear()
         self._discovered_robot_topics = self._scan_robot_description_topics()
         self._prune_root_robot_sessions()
         # Explicit refresh also releases/hides robots whose publisher is gone.
@@ -3003,22 +3115,204 @@ class ROS2ViserVisualizer:
             session.urdf_vis.update_cfg(joint_cfg)
         return True
 
+    def _update_session_scene(
+        self, session: RobotSession, wall_now: Optional[float] = None
+    ) -> None:
+        """Synchronize base TF and joint_states and commit scene changes atomically."""
+        now_mono = time.monotonic() if wall_now is None else wall_now
+        frame = self._selected_viz_frame
+        root_link = session.urdf_root_link
+        has_dynamic_tf = bool(
+            frame
+            and frame != _VIZ_FRAME_FIXED
+            and root_link
+            and frame != root_link
+            and session.interface.robot_node is not None
+        )
+
+        probed_tf = None
+        tf_stamp_ns: Optional[int] = None
+        if has_dynamic_tf:
+            probed_tf = self._lookup_transform_quiet(
+                frame, root_link, interface=session.interface
+            )
+            if probed_tf is None:
+                if session.base_tf_ok:
+                    session.base_tf_ok = False
+                    logger.warning(
+                        "No TF %s <- %s for %s (simulation stopped?); robot root stays "
+                        "at its last pose until TF returns",
+                        frame,
+                        root_link,
+                        session.robot_description_topic,
+                    )
+            else:
+                if not session.base_tf_ok:
+                    session.base_tf_ok = True
+                    logger.info(
+                        "TF %s <- %s is back for %s",
+                        frame,
+                        root_link,
+                        session.robot_description_topic,
+                    )
+                session.last_data_ts = now_mono
+                if getattr(session, "stale_hidden", False):
+                    self._set_session_stale_hidden(session, False)
+                tf_stamp_ns = self._transform_stamp_ns(probed_tf)
+
+        joint_stamp_fn = getattr(
+            session.interface, "get_latest_joint_state_stamp_ns", None
+        )
+        joint_stamp_ns = int(joint_stamp_fn()) if callable(joint_stamp_fn) else 0
+
+        render_sync = getattr(session, "render_sync", None)
+        if render_sync is None:
+            render_sync = RenderClockSync(
+                render_delay_sec=float(
+                    getattr(self.config, "render_delay_sec", 0.03) or 0.0
+                )
+            )
+            session.render_sync = render_sync
+        decision = render_sync.step(
+            wall_now=now_mono,
+            tf_stamp_ns=tf_stamp_ns,
+            joint_stamp_ns=joint_stamp_ns,
+            has_dynamic_base_tf=has_dynamic_tf,
+        )
+        if decision.clock_mismatch and not getattr(session, "clock_mismatch_warned", False):
+            session.clock_mismatch_warned = True
+            logger.warning(
+                "Clock domain mismatch between TF (%s) and /joint_states (%s) for %s; "
+                "falling back to unaligned latest frames with atomic commits",
+                tf_stamp_ns,
+                joint_stamp_ns,
+                session.robot_description_topic,
+            )
+        session.last_render_stamp_ns = decision.query_stamp_ns
+
+        base_pose = None
+        if frame and frame != _VIZ_FRAME_FIXED and root_link:
+            if frame == root_link:
+                base_pose = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))
+            elif has_dynamic_tf:
+                tf_to_apply = probed_tf
+                if (
+                    decision.query_stamp_ns is not None
+                    and decision.query_stamp_ns != tf_stamp_ns
+                ):
+                    looked_up = self._lookup_transform_quiet(
+                        frame,
+                        root_link,
+                        interface=session.interface,
+                        stamp_ns=decision.query_stamp_ns,
+                    )
+                    if looked_up is not None:
+                        tf_to_apply = looked_up
+                if tf_to_apply is not None:
+                    t = tf_to_apply.transform.translation
+                    r = tf_to_apply.transform.rotation
+                    base_pose = (
+                        (float(t.x), float(t.y), float(t.z)),
+                        (float(r.w), float(r.x), float(r.y), float(r.z)),
+                    )
+
+        joint_cfg: Dict[str, float] = {}
+        joint_state = session.interface.get_joint_state()
+        if joint_state is None:
+            if session.joint_state_ok:
+                session.joint_state_ok = False
+                config = session.interface.config
+                topic = getattr(config, "joint_states_topic", "?")
+                ns = (getattr(config, "namespace", "") or "").strip("/")
+                effective = (
+                    f"/{ns}/{str(topic).lstrip('/')}"
+                    if ns and isinstance(topic, str) and not topic.startswith("/")
+                    else topic
+                )
+                logger.warning(
+                    "No joint_states for %s (subscribed to %s → %s); robot pose "
+                    "stays frozen until they return",
+                    session.robot_description_topic,
+                    topic,
+                    effective,
+                )
+        else:
+            if not session.joint_state_ok:
+                session.joint_state_ok = True
+                logger.info(
+                    "joint_states is back for %s", session.robot_description_topic
+                )
+            session.last_data_ts = now_mono
+            if getattr(session, "stale_hidden", False):
+                self._set_session_stale_hidden(session, False)
+            sampler = getattr(session.interface, "sample_joint_positions", None)
+            if callable(sampler):
+                sampled = sampler(
+                    decision.query_stamp_ns,
+                    joint_names=session.urdf_actuated_joint_names,
+                )
+                if sampled:
+                    joint_cfg = sampled
+            if not joint_cfg:
+                joint_cfg = self._map_joint_states_for_session(
+                    session,
+                    joint_state["names"],
+                    joint_state["positions"],
+                )
+
+        base_dirty = base_pose is not None and not poses_close(
+            getattr(session, "last_base_pose", None), base_pose
+        )
+        joints_dirty = bool(joint_cfg) and not joint_cfgs_close(
+            getattr(session, "last_joint_cfg", None), joint_cfg
+        )
+        if not (base_dirty or joints_dirty):
+            return
+
+        updater: Optional[FastUrdfUpdater] = None
+        prepared = None
+        if joints_dirty:
+            updater = self._get_fast_urdf_updater(session)
+            if updater is not None:
+                prepared = updater.prepare(joint_cfg)
+                if not base_dirty and not prepared[0] and not prepared[1]:
+                    session.last_joint_cfg = dict(joint_cfg)
+                    return
+
+        server = getattr(self, "server", None)
+        with self._atomic_context(server):
+            if base_dirty and base_pose is not None:
+                try:
+                    session.robot_base_frame.position = base_pose[0]
+                    session.robot_base_frame.wxyz = base_pose[1]
+                    session.last_base_pose = base_pose
+                except Exception as e:
+                    logger.debug(f"Failed to apply robot base TF pose: {e}")
+            if joints_dirty:
+                if updater is not None and prepared is not None:
+                    updater.apply(prepared)
+                else:
+                    session.urdf_vis.update_cfg(joint_cfg)
+                session.last_joint_cfg = dict(joint_cfg)
+        self._flush_handle(server)
+
     def _update_loop(self):
         """Update all shared robot scenes and each browser's control panels."""
-        update_period = 1.0 / self.config.update_rate
+        update_period = 1.0 / max(1.0, float(self.config.update_rate))
+        panel_rate = max(1.0, float(getattr(self.config, "panel_rate", 15.0) or 15.0))
+        panel_period = 1.0 / panel_rate
         last_joint_warn: dict[str, float] = {}
+        next_tick = time.monotonic()
 
         while self._running:
+            loop_now = time.monotonic()
             # Keep driving shared robot meshes even while a client is switching
             # panels; only panel rebind needs to wait on _switching_robot.
             try:
                 self._recover_stuck_switch()
                 for session in list(self._robot_sessions.values()):
                     try:
-                        # Still apply TF even if joint_states briefly time out.
-                        if session.interface.robot_node is not None:
-                            self._apply_session_base_from_tf(session)
-                        self._update_session_joint_state(session)
+                        self._update_session_scene(session, wall_now=loop_now)
                     except Exception as e:
                         key = session.robot_description_topic
                         now = time.time()
@@ -3036,14 +3330,36 @@ class ROS2ViserVisualizer:
                         if view.switching:
                             continue
                         try:
-                            if view.fsm_panel is not None:
-                                view.fsm_panel.update()
-                            if view.gripper_panel is not None:
-                                view.gripper_panel.update()
-                            if view.joint_panel is not None:
-                                view.joint_panel.update()
+                            if loop_now - getattr(view, "panel_last_update", 0.0) >= panel_period:
+                                view.panel_last_update = loop_now
+                                if view.fsm_panel is not None:
+                                    view.fsm_panel.update()
+                                if view.gripper_panel is not None:
+                                    view.gripper_panel.update()
+                                if view.joint_panel is not None:
+                                    view.joint_panel.update()
                             if view.marker_manager is not None:
-                                view.marker_manager.update()
+                                topic = view.selected_robot_topic
+                                view_session = (
+                                    self._robot_sessions.get(topic) if topic else None
+                                )
+                                set_stamp = getattr(
+                                    view.marker_manager, "set_render_stamp_ns", None
+                                )
+                                if callable(set_stamp):
+                                    set_stamp(
+                                        getattr(
+                                            view_session, "last_render_stamp_ns", None
+                                        )
+                                        if view_session is not None
+                                        else None
+                                    )
+                                with self._atomic_context(view.client):
+                                    view.marker_manager.update()
+                                if getattr(
+                                    view.marker_manager, "last_update_mutated", False
+                                ):
+                                    self._flush_handle(view.client)
                             self._update_client_hud(view)
                         except Exception as e:
                             logger.debug(
@@ -3056,7 +3372,13 @@ class ROS2ViserVisualizer:
                 # and stale sessions would never be released.
                 logger.error("Update loop iteration failed: %s", e, exc_info=True)
 
-            time.sleep(update_period)
+            next_tick += update_period
+            now_after = time.monotonic()
+            sleep_for = next_tick - now_after
+            if sleep_for > 0.0:
+                time.sleep(sleep_for)
+            elif now_after - next_tick > update_period:
+                next_tick = now_after
 
     def _recover_stuck_switch(self) -> None:
         """Clear a switch flag left set by a worker thread that never ran.
@@ -3211,6 +3533,9 @@ class ROS2ViserVisualizer:
                         topic,
                     )
                     self._destroy_session(topic)
+                    attempted = getattr(self, "_attempted_mode_upgrades", None)
+                    if attempted is not None:
+                        attempted.pop(topic, None)
                     removed_any = True
                     if topic in self._discovered_robot_topics:
                         self._discovered_robot_topics.remove(topic)
@@ -3412,6 +3737,26 @@ class ROS2ViserVisualizer:
             logger.debug(f"WBC mode watch scan failed: {e}")
             self._drop_auto_discover_snapshot()
             return
+
+        snapshot = getattr(self, "_auto_discover_snapshot", None)
+        snap_node = getattr(snapshot, "node", None) if snapshot is not None else None
+        count_pubs = getattr(snap_node, "count_publishers", None)
+        if callable(count_pubs):
+            def _has_pub(topic_name: str) -> bool:
+                try:
+                    return int(count_pubs(topic_name)) > 0
+                except Exception:
+                    return False
+
+            has_publisher: Optional[Callable[[str], bool]] = _has_pub
+        else:
+            has_publisher = None
+
+        attempted_map = getattr(self, "_attempted_mode_upgrades", None)
+        if attempted_map is None:
+            attempted_map = {}
+            self._attempted_mode_upgrades = attempted_map
+
         for session in candidates:
             allow_global = bool(
                 getattr(getattr(session.interface, "config", None), "wbc_allow_global_fallback", False)
@@ -3429,17 +3774,42 @@ class ROS2ViserVisualizer:
                 )
                 if graph_flag and not session_flag
             ]
+            graph_right_arm = graph_has_right_arm_cartesian(
+                all_topics,
+                getattr(session, "topic_prefix", ""),
+                allow_global_fallback=allow_global,
+                has_publisher=has_publisher,
+            )
+            session_has_right_arm = bool(
+                getattr(
+                    session,
+                    "has_right_arm",
+                    getattr(session.interface, "right_arm_handler", None) is not None,
+                )
+            )
+            if graph_right_arm and not session_has_right_arm:
+                upgrades.append("right_arm")
+            attempted = attempted_map.get(session.robot_description_topic, set())
+            upgrades = [u for u in upgrades if u not in attempted]
             if not upgrades:
                 continue
+            attempted_map.setdefault(session.robot_description_topic, set()).update(upgrades)
             session.mode_reload_scheduled = True
             logger.info(
-                "Late WBC mode detected for %s (%s); reloading session",
+                "Late robot mode/dual-arm detected for %s (%s); reloading session",
                 session.robot_description_topic,
                 ", ".join(upgrades),
             )
             self._schedule_session_reload(session.robot_description_topic)
 
+    def _invalidate_graph_snapshot(self) -> None:
+        """Force the next session creation to take a fresh ROS graph snapshot."""
+        self._last_graph_scan_ts = 0.0
+        self._last_graph_topics = None
+        self._last_graph_actions = None
+
     def _schedule_session_reload(self, topic: str) -> None:
+        self._invalidate_graph_snapshot()
         if getattr(self, "_switching_robot", False):
             self._pending_mode_reloads.add(topic)
             return

@@ -73,7 +73,7 @@ def main() -> None:
         root_node_name="/robot",
         # Mobile bases (G1D): keep scene ≡ world so robot and OCS2 markers share height.
         visualization_frame="world",
-        update_rate=100.0,
+        update_rate=60.0,
         robot_description_timeout=args.robot_timeout,
         load_collision_meshes=args.collision_meshes,
     )

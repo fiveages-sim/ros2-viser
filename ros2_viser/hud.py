@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from collections import deque
@@ -44,6 +45,7 @@ MPC_STALE_S = 1.0
 HISTORY_S = 5.0
 
 # WbcCurrentState constants (mirrored to avoid importing ROS in unit tests).
+_BASE_TRACKING = 2
 _BODY_TRACKING = 2
 _HEAD_FORWARD = 3
 _HEAD_TRACKING = 1
@@ -222,6 +224,38 @@ def _position_error_mm(a: Any, b: Any) -> Optional[float]:
     return 1000.0 * math.dist(pa, pb)
 
 
+def _planar_position_error_mm(a: Any, b: Any) -> Optional[float]:
+    import math
+
+    pa, pb = _pose_position(a), _pose_position(b)
+    if pa is None or pb is None:
+        return None
+    return 1000.0 * math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+
+
+def _yaw_error_deg(
+    a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]
+) -> Optional[float]:
+    import math
+
+    def _yaw(q: Tuple[float, float, float, float]) -> Optional[float]:
+        try:
+            x, y, z, w = (float(v) for v in q)
+        except (TypeError, ValueError):
+            return None
+        n = math.sqrt(x * x + y * y + z * z + w * w)
+        if n < 1e-9:
+            return None
+        x, y, z, w = x / n, y / n, z / n, w / n
+        return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+    ya, yb = _yaw(a), _yaw(b)
+    if ya is None or yb is None:
+        return None
+    dyaw = math.atan2(math.sin(ya - yb), math.cos(ya - yb))
+    return abs(math.degrees(dyaw))
+
+
 @dataclass
 class _Sample:
     pose: Any = None
@@ -269,6 +303,7 @@ class ErrorHudTelemetry:
         ("body_current_target", 2, 1),
         ("head_current_pose", 3, 0),
         ("head_current_target", 3, 1),
+        ("base_current_target", 4, 1),
     )
 
     def __init__(self, interface: Any) -> None:
@@ -292,7 +327,10 @@ class ErrorHudTelemetry:
         node = getattr(self._interface, "robot_node", None)
         if node is None:
             return
+        has_right_arm = getattr(self._interface, "right_arm_handler", None) is not None
         for topic, row, side in self._TOPICS:
+            if row == 1 and not has_right_arm:
+                continue
             try:
                 sub = node.create_subscription(
                     PoseStamped,
@@ -346,6 +384,7 @@ class ErrorHudTelemetry:
                     wbc.right_arm_state == _ARM_ENABLED,
                     wbc.body_state == _BODY_TRACKING and wbc.head_state != _HEAD_FORWARD,
                     wbc.head_state == _HEAD_TRACKING,
+                    getattr(wbc, "base_state", None) == _BASE_TRACKING,
                 ]
             except Exception:
                 pass
@@ -355,7 +394,39 @@ class ErrorHudTelemetry:
             self._samples.get((1, 1), _Sample()).valid,
             self._samples.get((2, 1), _Sample()).valid,
             self._samples.get((3, 1), _Sample()).valid,
+            self._samples.get((4, 1), _Sample()).valid,
         ]
+
+    def _measured_base_sample(self, target_frame: str, now: float) -> _Sample:
+        cached = self._samples.get((4, 0))
+        if cached is not None and cached.valid:
+            return cached
+        if not target_frame:
+            return _Sample()
+        get_base_pose = getattr(self._interface, "get_base_current_pose", None)
+        if not callable(get_base_pose):
+            return _Sample()
+        pose = get_base_pose(frame_id=target_frame)
+        if pose is None:
+            return _Sample()
+        received = now
+        get_last_tf_time = getattr(self._interface, "get_last_tf_time", None)
+        if callable(get_last_tf_time):
+            cfg = getattr(self._interface, "config", None)
+            base_link = (getattr(cfg, "base_marker_link_name", None) or "base_footprint").strip() or "base_footprint"
+            tf_wall = float(get_last_tf_time([base_link]))
+            if tf_wall > 0.0:
+                age = time.time() - tf_wall
+                if age > ERROR_STALE_S:
+                    received = now - age
+        return _Sample(
+            pose=SimpleNamespace(
+                header=SimpleNamespace(frame_id=target_frame),
+                pose=pose,
+            ),
+            received=received,
+            valid=True,
+        )
 
     def _update_history(self, key: Tuple[int, int], value: Optional[float], now: float) -> None:
         history = self._history.setdefault(key, deque())
@@ -383,13 +454,16 @@ class ErrorHudTelemetry:
                     sample.valid = False
         self._last_ocs2 = ocs2
 
-        active = self._active_rows() if ocs2 else [False, False, False, False]
-        titles = ["LEFT ARM" if active[1] else "ARM", "RIGHT ARM", "BODY", "HEAD"]
+        active = self._active_rows() if ocs2 else [False, False, False, False, False]
+        titles = ["LEFT ARM" if active[1] else "ARM", "RIGHT ARM", "BODY", "HEAD", "BASE"]
         thresholds = (ERROR_POS_GREEN_MM, ERROR_POS_RED_MM, ERROR_ANG_GREEN_DEG, ERROR_ANG_RED_DEG)
         rows: List[ErrorRow] = []
-        for row in range(4):
-            measured = self._samples.get((row, 0), _Sample())
+        for row in range(5):
             target = self._samples.get((row, 1), _Sample())
+            if row == 4:
+                measured = self._measured_base_sample(_pose_frame(target.pose), now) if active[row] else _Sample()
+            else:
+                measured = self._samples.get((row, 0), _Sample())
             pos = ang = None
             status = ""
             if active[row]:
@@ -400,10 +474,16 @@ class ErrorHudTelemetry:
                 elif not _pose_frame(measured.pose) or _pose_frame(measured.pose) != _pose_frame(target.pose):
                     status = "Frame mismatch"
                 else:
-                    pos = _position_error_mm(measured.pose, target.pose)
-                    qa = _pose_orientation(measured.pose)
-                    qb = _pose_orientation(target.pose)
-                    ang = _quat_angle_deg(qa, qb) if qa is not None and qb is not None else None
+                    if row == 4:
+                        pos = _planar_position_error_mm(measured.pose, target.pose)
+                        qa = _pose_orientation(measured.pose)
+                        qb = _pose_orientation(target.pose)
+                        ang = _yaw_error_deg(qa, qb) if qa is not None and qb is not None else None
+                    else:
+                        pos = _position_error_mm(measured.pose, target.pose)
+                        qa = _pose_orientation(measured.pose)
+                        qb = _pose_orientation(target.pose)
+                        ang = _quat_angle_deg(qa, qb) if qa is not None and qb is not None else None
                     if pos is None or ang is None:
                         status = "Invalid pose"
                         pos = ang = None

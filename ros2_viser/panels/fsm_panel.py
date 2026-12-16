@@ -21,7 +21,13 @@ _WBC_STATE_WARN_AFTER_S = 5.0
 # Do not repeat the QoS hint more often than this while state stays missing.
 _WBC_STATE_WARN_INTERVAL_S = 60.0
 
-# Body mode display key → mode_command (aligned with RViz OCS2FSMPanel).
+# Base / Body / Head mode display keys → mode_command (aligned with RViz OCS2FSMPanel).
+_BASE_MODE_OPTIONS: Tuple[Tuple[str, str, int], ...] = (
+    ("wbc_base_locked", "BASE_LOCK", WbcCurrentState.BASE_LOCKED),
+    ("wbc_base_unlocked", "BASE_UNLOCK", WbcCurrentState.BASE_UNLOCKED),
+    ("wbc_base_tracking", "BASE_TRACK", WbcCurrentState.BASE_TRACKING),
+)
+
 _BODY_MODE_OPTIONS: Tuple[Tuple[str, str, int], ...] = (
     ("wbc_body_free", "BODY_FREE", WbcCurrentState.BODY_FREE),
     ("wbc_body_vertical", "BODY_RELATIVE", WbcCurrentState.BODY_VERTICAL),
@@ -87,7 +93,7 @@ class FSMPanel:
         # WBC controls (RViz OCS2FSMPanel parity; OCS2 + is_wbc only)
         self._wbc_folder: Optional[viser.GuiFolderHandle] = None
         self._wbc_status_text: Optional[viser.GuiTextHandle] = None
-        self._wbc_base_checkbox: Optional[viser.GuiCheckboxHandle] = None
+        self._wbc_base_dropdown: Optional[viser.GuiDropdownHandle] = None
         self._wbc_left_arm_checkbox: Optional[viser.GuiCheckboxHandle] = None
         self._wbc_right_arm_checkbox: Optional[viser.GuiCheckboxHandle] = None
         self._wbc_bimanual_checkbox: Optional[viser.GuiCheckboxHandle] = None
@@ -98,6 +104,7 @@ class FSMPanel:
         # instead compare the event value against ``wbc_state``, which is immune to
         # the callback arriving after a refresh rewrote ``.value``.
         self._wbc_ui_syncing: bool = False
+        self._wbc_base_label_to_cmd: Dict[str, str] = {}
         self._wbc_body_label_to_cmd: Dict[str, str] = {}
         self._wbc_head_label_to_cmd: Dict[str, str] = {}
         self._wbc_last_visible: Optional[bool] = None
@@ -307,13 +314,14 @@ class FSMPanel:
         """Create whole-body control widgets (shown only in OCS2 when WBC is present)."""
         self._wbc_folder = None
         self._wbc_status_text = None
-        self._wbc_base_checkbox = None
+        self._wbc_base_dropdown = None
         self._wbc_left_arm_checkbox = None
         self._wbc_right_arm_checkbox = None
         self._wbc_bimanual_checkbox = None
         self._wbc_home_pose_checkbox = None
         self._wbc_body_dropdown = None
         self._wbc_head_dropdown = None
+        self._wbc_base_label_to_cmd = {}
         self._wbc_body_label_to_cmd = {}
         self._wbc_head_label_to_cmd = {}
         self._wbc_last_visible = None
@@ -328,11 +336,14 @@ class FSMPanel:
                 initial_value=self.translator("wbc_waiting_state"),
                 disabled=True,
             )
-            self._wbc_base_checkbox = self.server.gui.add_checkbox(
-                self.translator("wbc_base"),
-                initial_value=False,
+            base_labels, base_map = self._base_mode_options()
+            self._wbc_base_label_to_cmd = base_map
+            self._wbc_base_dropdown = self.server.gui.add_dropdown(
+                self.translator("wbc_base_mode"),
+                options=base_labels,
+                initial_value=base_labels[0],
             )
-            self._wbc_base_checkbox.on_update(self._on_wbc_base_toggled)
+            self._wbc_base_dropdown.on_update(self._on_wbc_base_mode_changed)
 
             self._wbc_left_arm_checkbox = self.server.gui.add_checkbox(
                 self.translator("wbc_left_arm"),
@@ -377,6 +388,29 @@ class FSMPanel:
             self._wbc_head_dropdown.on_update(self._on_wbc_head_mode_changed)
 
         self._set_wbc_controls_visible(False)
+
+    def _base_mode_options(self) -> Tuple[List[str], Dict[str, str]]:
+        """Return available base-mode labels and label→command map from capabilities."""
+        cap = getattr(self.ros2_interface, "wbc_capability", None)
+        labels: List[str] = []
+        mapping: Dict[str, str] = {}
+        for key, command, _state in _BASE_MODE_OPTIONS:
+            if command == "BASE_UNLOCK" and cap is not None and not cap.has_mobile_base:
+                continue
+            if (
+                command == "BASE_TRACK"
+                and cap is not None
+                and not (cap.has_mobile_base and getattr(cap, "base_tracking_enabled", False))
+            ):
+                continue
+            label = self.translator(key)
+            labels.append(label)
+            mapping[label] = command
+        if not labels:
+            label = self.translator("wbc_base_locked")
+            labels = [label]
+            mapping = {label: "BASE_LOCK"}
+        return labels, mapping
 
     def _body_mode_options(self) -> Tuple[List[str], Dict[str, str]]:
         """Return available body-mode labels and label→command map from capabilities."""
@@ -430,7 +464,7 @@ class FSMPanel:
             self._wbc_folder.visible = visible
         for handle in (
             self._wbc_status_text,
-            self._wbc_base_checkbox,
+            self._wbc_base_dropdown,
             self._wbc_left_arm_checkbox,
             self._wbc_right_arm_checkbox,
             self._wbc_bimanual_checkbox,
@@ -462,11 +496,9 @@ class FSMPanel:
         left_enabled = state.left_arm_state == WbcCurrentState.ARM_ENABLED
         right_enabled = state.right_arm_state == WbcCurrentState.ARM_ENABLED
         bimanual_coupled = state.bimanual_state == WbcCurrentState.BIMANUAL_COUPLED
-        base_unlocked = state.base_state == WbcCurrentState.BASE_UNLOCKED
         home_on = bool(state.home_joint_reference_enabled)
         head_forward = state.head_state == WbcCurrentState.HEAD_FORWARD
 
-        has_base = True if cap is None else bool(cap.has_mobile_base)
         has_bimanual = True if cap is None else bool(cap.has_bimanual_coupling)
         has_home = True if cap is None else bool(cap.has_home_joint_reference)
         any_arm_disabled = (not left_enabled) or (not right_enabled)
@@ -476,7 +508,28 @@ class FSMPanel:
             if self._wbc_status_text is not None:
                 self._wbc_status_text.value = "WBC"
 
-            self._set_checkbox(self._wbc_base_checkbox, base_unlocked, disabled=not has_base)
+            base_labels, base_map = self._base_mode_options()
+            self._wbc_base_label_to_cmd = base_map
+            if self._wbc_base_dropdown is not None:
+                self._wbc_base_dropdown.options = base_labels
+                current_base_label = None
+                for key, _cmd, base_state in _BASE_MODE_OPTIONS:
+                    if base_state == state.base_state:
+                        current_base_label = self.translator(key)
+                        break
+                if current_base_label not in base_labels:
+                    if current_base_label is not None:
+                        base_labels = list(base_labels) + [current_base_label]
+                        base_map[current_base_label] = next(
+                            cmd for _k, cmd, bs in _BASE_MODE_OPTIONS if bs == state.base_state
+                        )
+                        self._wbc_base_label_to_cmd = base_map
+                        self._wbc_base_dropdown.options = base_labels
+                    else:
+                        current_base_label = base_labels[0]
+                if self._wbc_base_dropdown.value != current_base_label:
+                    self._wbc_base_dropdown.value = current_base_label
+                self._wbc_base_dropdown.disabled = len(base_labels) <= 1
 
             if bimanual_coupled:
                 self._set_checkbox(self._wbc_left_arm_checkbox, True, disabled=True)
@@ -535,23 +588,27 @@ class FSMPanel:
         finally:
             self._wbc_ui_syncing = False
 
-    def _on_wbc_base_toggled(self, event) -> None:
-        """Checkbox ON means the base is unlocked."""
-        if self._cleaned_up or self._wbc_base_checkbox is None:
+    def _on_wbc_base_mode_changed(self, event) -> None:
+        if self._cleaned_up or self._wbc_ui_syncing or self._wbc_base_dropdown is None:
             return
-        cap = getattr(self.ros2_interface, "wbc_capability", None)
-        if cap is not None and not cap.has_mobile_base:
-            self._refresh_wbc_ui()
+        command = self._wbc_base_label_to_cmd.get(event.target.value)
+        if not command:
             return
         state = getattr(self.ros2_interface, "wbc_state", None)
         if state is None:
             return
-        desired = bool(event.target.value)
-        actual = state.base_state == WbcCurrentState.BASE_UNLOCKED
-        if desired == actual:
-            # Echo of our own refresh, or a stale UI value: nothing to send.
-            return
-        self._send_mode_command("BASE_UNLOCK" if desired else "BASE_LOCK")
+        cap = getattr(self.ros2_interface, "wbc_capability", None)
+        if cap is not None:
+            if command in ("BASE_UNLOCK", "BASE_TRACK") and not cap.has_mobile_base:
+                self._refresh_wbc_ui()
+                return
+            if command == "BASE_TRACK" and not getattr(cap, "base_tracking_enabled", False):
+                self._refresh_wbc_ui()
+                return
+        for _key, cmd, base_state in _BASE_MODE_OPTIONS:
+            if cmd == command and state.base_state == base_state:
+                return
+        self._send_mode_command(command)
 
     def _on_wbc_left_arm_toggled(self, event) -> None:
         if self._cleaned_up or self._wbc_left_arm_checkbox is None:
@@ -853,13 +910,14 @@ class FSMPanel:
         self._send_marker_pose_button = None
         self._wbc_folder = None
         self._wbc_status_text = None
-        self._wbc_base_checkbox = None
+        self._wbc_base_dropdown = None
         self._wbc_left_arm_checkbox = None
         self._wbc_right_arm_checkbox = None
         self._wbc_bimanual_checkbox = None
         self._wbc_home_pose_checkbox = None
         self._wbc_body_dropdown = None
         self._wbc_head_dropdown = None
+        self._wbc_base_label_to_cmd = {}
         self._wbc_body_label_to_cmd = {}
         self._wbc_head_label_to_cmd = {}
         self._wbc_last_visible = None
